@@ -2114,18 +2114,15 @@ export function serializeSessionContext(session: URI, chatId: string | undefined
 		return result.text || undefined;
 	};
 
+	const windowStart = Math.max(0, snapshot.turns.length + (snapshot.activeTurn ? 1 : 0) - transcriptLimit);
 	const entries: { id?: string; message: Message; parts: readonly ResponsePart[]; state: TurnState | 'inProgress' }[] =
-		snapshot.turns.map(t => ({ id: t.id, message: t.message, parts: t.responseParts, state: t.state }));
+		snapshot.turns.slice(windowStart).map(t => ({ id: t.id, message: t.message, parts: t.responseParts, state: t.state }));
 	if (snapshot.activeTurn) {
 		entries.push({ message: snapshot.activeTurn.message, parts: snapshot.activeTurn.responseParts, state: 'inProgress' });
 	}
-	if (entries.length > transcriptLimit) {
-		truncated = true;
-	}
-	const windowStart = Math.max(0, entries.length - transcriptLimit);
-	const windowed = entries.slice(windowStart);
+	truncated = windowStart > 0;
 
-	const transcript: ISerializedContextTurn[] = windowed.map((entry, index): ISerializedContextTurn => {
+	const transcript: ISerializedContextTurn[] = entries.map((entry, index): ISerializedContextTurn => {
 		const user = trunc(entry.message.text, caps.user);
 		const assistantText = assistantTextOf(entry.parts);
 		const assistant = trunc(assistantText, caps.assistant);

@@ -1526,7 +1526,7 @@ suite('AgentService (node dispatcher)', () => {
 			});
 		}
 
-		test('fresh authentication reaches cold default-chat history before restore tries to read it', async () => {
+		test('fresh authentication reaches metadata-only default-chat history before subscription reads it', async () => {
 			const historyCredentials: (string | undefined)[] = [];
 			class ScopedAgent extends MockAgent {
 				readonly supportsScopedCredentials = true;
@@ -1544,22 +1544,30 @@ suite('AgentService (node dispatcher)', () => {
 			const data = createPerSessionDataService();
 			const scopedService = disposables.add(createTestAgentService(new NullLogService(), fileService, data.service, { _serviceBrand: undefined } as IProductService, createNoopGitService()));
 			const provider = disposables.add(new ScopedAgent('copilot'));
+			const folder = URI.file('/scoped-history');
+			provider.resolvedWorkingDirectory = folder;
+			provider.sessionMetadataOverrides = { workingDirectories: [folder] };
 			registerTestAgentProvider(scopedService, provider);
 			const previous = source();
 			await scopedService.authenticate({ resource: GITHUB_COPILOT_PROTECTED_RESOURCE.resource, token: 'previous' }, previous);
-			const session = await scopedService.createSession({ legacyChatUris: false, provider: 'copilot', credentials: previous });
+			const session = await scopedService.createSession({ legacyChatUris: false, provider: 'copilot', credentials: previous, workingDirectories: [folder] });
+			await scopedService.whenCatalogReconciliationIdle();
+			await getTestSessionStateStore(scopedService).whenIdle(undefined);
 			const chat = URI.parse(hostDefaultChat(scopedService, session));
 			getStateManager(scopedService).removeSession(session.toString());
 			getTestAgentServiceComposition(scopedService).authenticationService.releaseSessionCredentials(session.toString());
 			previous.dispose();
 			const fresh = source();
 			await scopedService.authenticate({ resource: GITHUB_COPILOT_PROTECTED_RESOURCE.resource, token: 'fresh' }, fresh);
+			await scopedService.restoreSessionMetadata(session);
+			const metadataOnly = { reads: historyCredentials.length, resolved: !!getStateManager(scopedService).getChatState(chat.toString()) };
 			await scopedService.subscribe(chat, 'reconnected', undefined, fresh);
 			assert.deepStrictEqual({
+				metadataOnly,
 				historyCredentials,
 				restored: getStateManager(scopedService).getSessionState(session.toString())?.defaultChat,
 				globalAuthentication: provider.authenticateCalls,
-			}, { historyCredentials: ['fresh'], restored: chat.toString(), globalAuthentication: [] });
+			}, { metadataOnly: { reads: 0, resolved: false }, historyCredentials: ['fresh'], restored: chat.toString(), globalAuthentication: [] });
 			assert.throws(() => getTestAgentServiceComposition(scopedService).authenticationService.getAuthToken({
 				resource: GITHUB_COPILOT_PROTECTED_RESOURCE.resource, session: chat.toString(),
 			}), { code: AhpErrorCodes.AuthRequired });
@@ -27602,6 +27610,115 @@ suite('AgentService (node dispatcher)', () => {
 			});
 		});
 
+		test('metadata restoration defers history and customizations, then coalesces a retryable full restore', async () => {
+			class MetadataAgent extends MockAgent {
+				activatingReads = 0;
+				override async getChatMetadata(chat: URI, context: URI | IAgentChatContext, _providerData?: string, options?: IAgentChatMetadataOptions): Promise<IAgentChatMetadata | undefined> {
+					if (options?.activation === 'restore') {
+						this.activatingReads++;
+					}
+					return super.getChatMetadata(chat, context);
+				}
+			}
+			const svc = disposables.add(createTestAgentService(new NullLogService(), fileService, createSessionDataService(), { _serviceBrand: undefined } as IProductService, createNoopGitService()));
+			const agent = disposables.add(new MetadataAgent('copilot'));
+			const folder = URI.file('/lazy-history');
+			agent.resolvedWorkingDirectory = folder;
+			agent.sessionMetadataOverrides = { workingDirectories: [folder] };
+			registerTestAgentProvider(svc, agent);
+			const session = await svc.createSession({ provider: agent.id, workingDirectories: [folder] });
+			await svc.whenCatalogReconciliationIdle();
+			await getTestSessionStateStore(svc).whenIdle(undefined);
+			const stateManager = getStateManager(svc);
+			const chat = stateManager.getDefaultChat(session.toString())!;
+			stateManager.removeSession(session.toString());
+			let messages = 0;
+			let customizations = 0;
+			let fail = true;
+			const turns: Turn[] = [{ id: 'old-turn', message: { text: 'Original prompt', origin: { kind: MessageKind.User } }, responseParts: [], usage: undefined, state: TurnState.Complete }];
+			agent.chats.getMessages = async () => {
+				messages++;
+				if (fail) {
+					throw new Error('History temporarily unavailable');
+				}
+				return turns;
+			};
+			agent.getChatCustomizations = async () => { customizations++; return []; };
+			agent.activatingReads = 0;
+			const materializations = spy(agent, 'materializeChat');
+
+			await svc.restoreSessionMetadata(session);
+			const metadataOnly = {
+				messages, customizations, activatingReads: agent.activatingReads,
+				materializations: materializations.callCount,
+				sessionVisible: !!stateManager.getSnapshot(session.toString()),
+				chatResolved: !!stateManager.getChatState(chat),
+			};
+			await assert.rejects(svc.restoreSession(session), /History temporarily unavailable/);
+			const unresolvedAfterFailure = !stateManager.getChatState(chat);
+			fail = false;
+			await Promise.all([svc.restoreSession(session), svc.restoreSession(session)]);
+
+			assert.deepStrictEqual({
+				metadataOnly, unresolvedAfterFailure, messages, customizations,
+				materializations: materializations.callCount,
+				turns: stateManager.getChatState(chat)?.turns.map(turn => ({ id: turn.id, text: turn.message.text })),
+			}, {
+				metadataOnly: { messages: 0, customizations: 0, activatingReads: 0, materializations: 0, sessionVisible: true, chatResolved: false },
+				unresolvedAfterFailure: true, messages: 2, customizations: 1,
+				materializations: 2,
+				turns: [{ id: 'old-turn', text: 'Original prompt' }],
+			});
+		});
+
+		for (const stage of ['history', 'customizations'] as const) {
+			test(`metadata restoration discards ${stage} from a replaced default chat`, async () => {
+				const svc = disposables.add(createTestAgentService(new NullLogService(), fileService, createSessionDataService(), { _serviceBrand: undefined } as IProductService, createNoopGitService()));
+				const agent = disposables.add(new MockAgent('copilot'));
+				const folder = URI.file('/lazy-history');
+				agent.resolvedWorkingDirectory = folder;
+				agent.sessionMetadataOverrides = { workingDirectories: [folder] };
+				registerTestAgentProvider(svc, agent);
+				const session = await svc.createSession({ provider: agent.id, workingDirectories: [folder] });
+				await svc.whenCatalogReconciliationIdle();
+				await getTestSessionStateStore(svc).whenIdle(undefined);
+				const stateManager = getStateManager(svc);
+				const chat = stateManager.getDefaultChat(session.toString())!;
+				stateManager.removeSession(session.toString());
+				await svc.restoreSessionMetadata(session);
+				const reached = new DeferredPromise<void>();
+				const release = new DeferredPromise<void>();
+				const wait = async () => { reached.complete(); await release.p; };
+				let customizationReads = 0;
+				agent.chats.getMessages = async () => {
+					if (stage === 'history') {
+						await wait();
+					}
+					return [];
+				};
+				agent.getChatCustomizations = async () => {
+					customizationReads++;
+					await wait();
+					return [{ type: CustomizationType.Plugin, id: customizationId('file:///stale'), uri: 'file:///stale', name: 'Stale' }];
+				};
+				const restoring = svc.restoreSession(session);
+				const rejected = assert.rejects(restoring, /invalidated/);
+				try {
+					await reached.p;
+					stateManager.removeSession(session.toString());
+					await svc.restoreSessionMetadata(session);
+				} finally {
+					release.complete();
+				}
+				await rejected;
+				assert.deepStrictEqual({
+					customizationReads,
+					customizations: stateManager.getSessionState(session.toString())?.customizations ?? [],
+					resolved: !!stateManager.getChatState(chat),
+				}, { customizationReads: stage === 'history' ? 0 : 1, customizations: [], resolved: false });
+			});
+		}
+
 		test('waits for initial provider migration before restoring a session', async () => {
 			class DelayedMigrationAgent extends MockAgent {
 				readonly migrationGate = new DeferredPromise<void>();
@@ -31504,6 +31621,39 @@ suite('AgentService (node dispatcher)', () => {
 				owner: parent,
 			});
 		});
+
+		for (const legacy of [false, true]) {
+			test(`subagent reconstruction resolves metadata-only parent history (${legacy ? 'legacy session' : 'chat'})`, async () => {
+				const svc = disposables.add(createTestAgentService(new NullLogService(), fileService, createSessionDataService(), { _serviceBrand: undefined } as IProductService, createNoopGitService()));
+				const folder = URI.file('/lazy-subagent-history');
+				copilotAgent.resolvedWorkingDirectory = folder;
+				copilotAgent.sessionMetadataOverrides = { workingDirectories: [folder] };
+				registerTestAgentProvider(svc, copilotAgent);
+				const session = await svc.createSession({ legacyChatUris: true, provider: 'copilot', workingDirectories: [folder] });
+				await svc.whenCatalogReconciliationIdle();
+				await getTestSessionStateStore(svc).whenIdle(undefined);
+				const stateManager = getStateManager(svc);
+				stateManager.removeSession(session.toString());
+				copilotAgent.sessionMessages = subagentHistory(session);
+				await svc.restoreSessionMetadata(session);
+				const parentInitiallyResolved = !!stateManager.getDefaultChatState(session.toString());
+				const child = legacy ? buildSubagentSessionUri(session.toString(), 'tc-sub') : buildSubagentChatUri(session.toString(), 'tc-sub');
+				if (!legacy) {
+					stateManager.registerRestoredChatSummary(session.toString(), child, {
+						storageResource: child,
+						origin: { kind: ChatOriginKind.Tool, chat: buildDefaultChatUri(session), toolCallId: 'tc-sub' },
+					});
+				}
+				await svc.subscribe(URI.parse(child), 'client-metadata-subagent');
+				const state = legacy ? stateManager.getSessionState(child) : stateManager.getChatState(child);
+				assert.deepStrictEqual({
+					parentInitiallyResolved,
+					parentTurns: stateManager.getDefaultChatState(session.toString())?.turns.length,
+					childTitle: state?.title,
+					childTurns: state?.turns.length,
+				}, { parentInitiallyResolved: false, parentTurns: 1, childTitle: legacy ? 'Explore' : 'Find related files', childTurns: 1 });
+			});
+		}
 
 		test('subscribing to a canonical subagent chat with no recorded owner and no restore in flight is not found', async () => {
 			registerTestAgentProvider(service, copilotAgent);
@@ -35669,20 +35819,24 @@ suite('AgentService (node dispatcher)', () => {
 			});
 		});
 
-		test('hydrates a missing peer chat when resolving a generic Chat attachment', async () => {
+		test('hydrates a missing peer chat when resolving a generic Chat attachment without reading its cold parent history', async () => {
 			const db = new TestSessionDatabase();
 			const localService = disposables.add(createTestAgentService(new NullLogService(), fileService, createSessionDataService(db), { _serviceBrand: undefined } as IProductService, createNoopGitService()));
 			const agent = disposables.add(new SideChatAgent('copilot'));
+			const folder = URI.file('/attachment-context');
+			agent.sessionMetadataOverrides = { workingDirectories: [folder] };
 			registerTestAgentProvider(localService, agent);
-			const session = await localService.createSession({ legacyChatUris: true, provider: 'copilot' });
+			const session = await localService.createSession({ legacyChatUris: true, provider: 'copilot', workingDirectories: [folder] });
+			const caller = await localService.createSession({ legacyChatUris: true, provider: 'copilot' });
 			const peerChat = URI.parse(buildChatUri(session, 'peer-1'));
 			await localService.createChat(session, peerChat);
 			await localService.whenCatalogReconciliationIdle();
 			agent.chatMessages.set(peerChat.toString(), [completedTurn('peer-turn', 'Remember X', 'Remembered')]);
-			getStateManager(localService).removeChat(session.toString(), peerChat.toString());
+			getStateManager(localService).removeSession(session.toString());
+			const historyReads = spy(agent.chats, 'getMessages');
 
 			const sent = Event.toPromise(agent.onDidSendMessage);
-			localService.dispatchAction(buildDefaultChatUri(session), {
+			localService.dispatchAction(buildDefaultChatUri(caller), {
 				type: ActionType.ChatTurnStarted,
 				turnId: 'turn-1',
 				startedAt: '2025-01-01T00:00:00.000Z',
@@ -35702,10 +35856,12 @@ suite('AgentService (node dispatcher)', () => {
 			const attachment = agent.sendMessageCalls[0].attachments?.[0];
 			assert.deepStrictEqual({
 				peerHydrated: !!getStateManager(localService).getChatState(peerChat.toString()),
+				historyReads: historyReads.getCalls().map(call => call.args[0].toString()),
 				type: attachment?.type,
 				hasTranscript: attachment?.type === MessageAttachmentKind.Simple && attachment.modelRepresentation?.includes('User: Remember X'),
 			}, {
 				peerHydrated: true,
+				historyReads: [peerChat.toString()],
 				type: MessageAttachmentKind.Simple,
 				hasTranscript: true,
 			});
@@ -37860,6 +38016,7 @@ suite('AgentService (node dispatcher)', () => {
 		]) {
 			test(`get_session_context repeatedly reads a cold ${archived ? 'archived' : 'unarchived'} ${target} chat without opening it`, async () => {
 				let failPeerHistoryRead = false;
+				const reads: string[] = [];
 				class ContextAgent extends MockAgent {
 					serverToolHost: IAgentServerToolHost | undefined;
 					setServerToolHost(host: IAgentServerToolHost): void {
@@ -37867,6 +38024,7 @@ suite('AgentService (node dispatcher)', () => {
 					}
 					override async getSessionMessages(chat: URI): Promise<readonly Turn[]> {
 						const targetName = parseChatUri(chat)?.chatId === 'peer-context' ? 'peer' : 'default';
+						reads.push(targetName);
 						if (targetName === 'peer' && failPeerHistoryRead) {
 							throw new Error('Peer history unavailable');
 						}
@@ -37881,8 +38039,10 @@ suite('AgentService (node dispatcher)', () => {
 				const db = new TestSessionDatabase();
 				const localService = disposables.add(createTestAgentService(new NullLogService(), fileService, createSessionDataService(db), { _serviceBrand: undefined } as IProductService, createNoopGitService()));
 				const agent = disposables.add(new ContextAgent('copilot'));
+				const folder = URI.file('/context-history');
+				agent.sessionMetadataOverrides = { workingDirectories: [folder] };
 				registerTestAgentProvider(localService, agent);
-				const session = await localService.createSession({ legacyChatUris: true, provider: 'copilot' });
+				const session = await localService.createSession({ legacyChatUris: true, provider: 'copilot', workingDirectories: [folder] });
 				const caller = await localService.createSession({ legacyChatUris: true, provider: 'copilot' });
 				const peer = buildChatUri(session, 'peer-context');
 				await seedNormalizedPeers(localService, session, [{ chat: peer, order: 0, providerData: 'peer-context' }]);
@@ -37898,14 +38058,15 @@ suite('AgentService (node dispatcher)', () => {
 				};
 				const read = async (input: typeof args & { responseTurnId?: string; responseOffset?: number }) =>
 					JSON.parse(await agent.serverToolHost!.executeTool(buildDefaultChatUri(caller), SessionServerToolName.GetSessionContext, input));
+				reads.length = 0;
 				const first = await read(args);
 				const second = await read(args);
 				const page = await read({ ...args, responseTurnId: 'completed-turn', responseOffset: 10 });
 				const transcript = [
 					{ turn: 1, state: 'complete', user: 'Original task', assistant: `Completed ${target} answer` },
 				];
-				assert.deepStrictEqual({ first: first.transcript, second: second.transcript, response: page.assistant }, {
-					first: transcript, second: transcript, response: `${target} answer`,
+				assert.deepStrictEqual({ first: first.transcript, second: second.transcript, response: page.assistant, histories: [...new Set(reads)] }, {
+					first: transcript, second: transcript, response: `${target} answer`, histories: [target],
 				});
 				if (archived) {
 					await waitForCondition(stateManager.onDidRemoveSession, () => !stateManager.getSessionState(session.toString()), 'transcript read kept the archived session resident');

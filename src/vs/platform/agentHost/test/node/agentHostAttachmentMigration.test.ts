@@ -188,4 +188,31 @@ suite('AgentHostAttachmentMigration', () => {
 			notCopied: undefined,
 		});
 	});
+
+	test('waits for metadata-only history to be requested before resuming attachment copies', async () => {
+		const { stateManager, migration, records } = setup();
+		const source = 'copilot:/metadata-source';
+		const target = 'copilot:/metadata-target';
+		const peer = buildChatUri(source, 'peer');
+		let reads = 0;
+		const resolver = async () => { reads++; return { turns: [] }; };
+		stateManager.restoreSessionData(summary(target), (_session, chat) => chat, {
+			title: undefined, modifiedAt: new Date(0).toISOString(), workingDirectories: undefined,
+			isRead: undefined, draft: undefined, config: undefined, providerData: undefined, resolver,
+		}, false);
+		stateManager.registerRestoredChatSummary(target, peer, { storageResource: peer, resolver });
+		stateManager.recordMovedChatOrigins(new Map([[peer, source]]));
+
+		await migration.resume([peer]);
+		await migration.whenIdle();
+		const metadataOnly = { reads, copies: records.size };
+		await stateManager.resolveChatState(buildDefaultChatUri(target));
+		await migration.whenIdle();
+
+		assert.deepStrictEqual({ metadataOnly, reads, copy: records.get(peer) }, {
+			metadataOnly: { reads: 0, copies: 0 },
+			reads: 2,
+			copy: { origin: source, storage: peer, copied: [], complete: true },
+		});
+	});
 });

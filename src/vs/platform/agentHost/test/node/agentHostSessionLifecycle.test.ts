@@ -874,7 +874,7 @@ suite('AgentHostSessionLifecycle', () => {
 		const sessionStateStore = createTestSessionStateStore(database, sessionData.createService());
 		const accessor = createSessionLifecycleAccessor(() => ({
 			listSessionLifecycleCandidates: async () => sessions.map(session => ({ session, pullRequestUrls: [PULL_REQUEST_URL], action: 'archive' as const })),
-			restoreSession: async () => { },
+			restoreSessionMetadata: async () => { },
 			archiveSession: session => stateManager.dispatchServerAction(session.toString(), { type: ActionType.SessionIsArchivedChanged, isArchived: true }),
 			canAutomaticallyDeleteArchivedSession: async () => false,
 			cleanupWorktree: async () => { },

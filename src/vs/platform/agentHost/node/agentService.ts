@@ -194,17 +194,13 @@ import { isModelRouterModelId, withRoutedModel } from '../common/modelRouter.js'
  */
 const RELEASE_COPIED_ATTACHMENT_ORIGINS = false;
 
-/**
- * How a session is loaded: in full, as when it is opened, or only its data, for a chat move (C15). A load for a move
- * reads what a full restore reads into the session's state except its default chat's conversation, and starts nothing
- * of its agent: no SDK session, MCP server, plugin client, changeset or server tool.
- */
-type SessionLoad = { readonly kind: 'full' } | { readonly kind: 'dataForMove'; readonly registration: IRegisteredSession };
+/** Metadata loads defer history; move-only loads additionally suppress session activation and visibility. */
+type SessionLoad = { readonly kind: 'full' } | { readonly kind: 'metadata' | 'dataForMove'; readonly registration: IRegisteredSession };
 
-/** A session whose data can't be loaded without starting its agent: a move restores it in full instead (C15). */
+/** A session whose passive metadata is insufficient for restoration. */
 class SessionDataUnavailableError extends Error {
 	constructor(session: string, reason: string) {
-		super(`The data of ${session} can't be loaded for a move: ${reason}`);
+		super(`The data of ${session} can't be loaded without starting its agent: ${reason}`);
 	}
 }
 
@@ -1965,8 +1961,10 @@ export class AgentService extends Disposable implements IAgentService {
 			return;
 		}
 		const chat = URI.parse(await this._readDefaultChat(session));
-		const turns = await agent.chats.getMessages(chat, this._chatContext(session, chat, await this._resolveDefaultChatStorageResource(session, chat)));
-		const prompt = turns[0]?.message.text.trim();
+		const context = this._chatContext(session, chat, await this._resolveDefaultChatStorageResource(session, chat));
+		const prompt = (agent.chats.getFirstUserPrompt
+			? await agent.chats.getFirstUserPrompt(chat, context)
+			: (await agent.chats.getMessages(chat, context))[0]?.message.text)?.trim();
 		if (prompt) {
 			await this._sideEffects.generateExternalSessionTitle(session.toString(), prompt);
 		}
@@ -2272,7 +2270,7 @@ export class AgentService extends Disposable implements IAgentService {
 		}
 		const sessionUri = URI.parse(owner);
 		if (!this._isSessionRestored(sessionUri.toString())) {
-			await this.restoreSession(sessionUri);
+			await this.restoreSessionMetadata(sessionUri);
 		} else {
 			const provider = this._providerService.getProviderForSession(sessionUri);
 			if (provider) {
@@ -2280,12 +2278,17 @@ export class AgentService extends Disposable implements IAgentService {
 			}
 		}
 		if (isAhpChatChannel(resource)) {
-			const state = await this._stateManager.resolveChatState(resource);
+			let state = await this._stateManager.resolveChatState(resource);
+			if (!state) {
+				await this.restoreSession(sessionUri);
+				state = await this._stateManager.resolveChatState(resource);
+			}
 			if (state) {
 				return state.turns;
 			}
 			throw new Error(`Cannot resolve peer chat attachment: ${resource}`);
 		}
+		await this._resolveRestoredSessionHistory(owner);
 		const resolved = readTurns();
 		if (resolved) {
 			return resolved;
@@ -2851,7 +2854,7 @@ export class AgentService extends Disposable implements IAgentService {
 	}
 
 	async removeSessionArtifact(session: URI, artifactId: string): Promise<ISessionArtifact | undefined> {
-		await this.restoreSession(session);
+		await this.restoreSessionMetadata(session);
 		const recordedChat = readSessionArtifacts(this._stateManager.getSessionState(session.toString())?._meta).find(artifact => artifact.id === artifactId)?.chat;
 		const chatUri = recordedChat && this._chatOwnership.getChatOwner(recordedChat) === session.toString() ? recordedChat : this._requireDefaultChat(session);
 		return new SessionArtifacts(this._stateManager, session.toString(), chatUri, this._createArtifactServerToolAccessor().persist).remove(artifactId, async artifact => {
@@ -3521,13 +3524,19 @@ export class AgentService extends Disposable implements IAgentService {
 		const leases = new DisposableStore();
 		try {
 			leases.add(this._pinSession(session.toString()));
-			await this.restoreSession(session);
-			const state = this._stateManager.getSessionState(session.toString());
+			await this.restoreSessionMetadata(session);
+			let state = this._stateManager.getSessionState(session.toString());
 			if (!state) {
 				return undefined;
 			}
 			const defaultChat = this._chatOwnership.getDefaultChat(session.toString());
-			const chat = chatId === undefined ? defaultChat : getSessionChatResource(state, chatId, defaultChat);
+			let chat = chatId === undefined ? defaultChat : getSessionChatResource(state, chatId, defaultChat);
+			if (chat === undefined && chatId !== undefined) {
+				// Older private chats may only be discoverable through the parent's transcript.
+				await this.restoreSession(session);
+				state = this._stateManager.getSessionState(session.toString());
+				chat = state && getSessionChatResource(state, chatId, this._chatOwnership.getDefaultChat(session.toString()));
+			}
 			if (chat === undefined) {
 				return undefined;
 			}
@@ -4864,7 +4873,7 @@ export class AgentService extends Disposable implements IAgentService {
 					return;
 				}
 				this._logService.info(`[AgentService] Restoring Agent-Merge-enabled session for monitoring: ${sessionStr}`);
-				await this.restoreSession(session);
+				await this.restoreSessionMetadata(session);
 				// Indexed with nothing on, as a session left when a chat moved its Agent Merge away and the host stopped before saying so.
 				const values = this._stateManager.getSessionState(sessionStr)?.config?.values;
 				if (values && !isAnyAgentMergeEnabled(values, this._sessionFolderKeyOf(sessionStr)) && readAgentMergeSessionState(values)?.enabled !== true) {
@@ -8751,7 +8760,7 @@ export class AgentService extends Disposable implements IAgentService {
 					leases.add(this._pinSession(sessionKey));
 					return false;
 				}
-				if (dataOnly && !this._restoreSessionInFlight.has(sessionKey) && (held || await this._canLoadDataForMove(session))) {
+				if (dataOnly && !this._restoreSessionInFlight.has(sessionKey) && (held || await this._canLoadSessionMetadata(session))) {
 					// Checked again after the reads above, right before holding it: only one kind of load runs for a session.
 					if (this._restoreSessionInFlight.has(sessionKey) || (this._stateManager.getSessionState(sessionKey) && !this._sessionResidency.isHeldForMove(session))) {
 						continue;
@@ -8803,12 +8812,8 @@ export class AgentService extends Disposable implements IAgentService {
 		});
 	}
 
-	/**
-	 * Whether a move can load `session` with its data only (C15): a registered session of the host whose chat list is
-	 * normalized. Anything else (a legacy catalog, an external or unregistered session, one whose registration awaits its
-	 * provider's migration) is restored in full, which knows how to adopt, migrate or refuse it.
-	 */
-	private async _canLoadDataForMove(session: URI): Promise<boolean> {
+	/** Metadata-only restoration requires a normalized native catalog with no pending provider migration. */
+	private async _canLoadSessionMetadata(session: URI): Promise<boolean> {
 		const sessionKey = session.toString();
 		if (this._orchestratorDatabase.toRuntimeSession(sessionKey) !== sessionKey) {
 			return false;
@@ -12433,7 +12438,7 @@ export class AgentService extends Disposable implements IAgentService {
 			};
 			const restoreSession = async (session: URI) => {
 				let restorationCredentials: IAgentHostCredentialSource | undefined;
-				if (!this._isSessionRestored(session.toString())) {
+				if (!this._isSessionRestored(session.toString()) || !this._stateManager.getDefaultChatState(session.toString())) {
 					restorationCredentials = await restorationSource(session);
 				}
 				return this.restoreSession(session, joinedRestore => telemetry.restoreStarted(joinedRestore), restorationCredentials, 'subscribe');
@@ -12443,7 +12448,8 @@ export class AgentService extends Disposable implements IAgentService {
 				if (containing === undefined) {
 					this._logService.trace(`[AgentService] subscribe: no owner recorded for changeset owner ${owner}`);
 				} else if (!this._isSessionRestored(containing)) {
-					await restoreSession(URI.parse(containing));
+					const sessionUri = URI.parse(containing);
+					await this._restoreSession(sessionUri, 'metadata', joinedRestore => telemetry.restoreStarted(joinedRestore), await restorationSource(sessionUri), 'subscribe');
 				}
 				return containing;
 			};
@@ -12897,7 +12903,7 @@ export class AgentService extends Disposable implements IAgentService {
 	 * through the parent session its URI names.
 	 */
 	private async _restoreChatOwnerSession(owner: string, restoreSession: (session: URI) => Promise<void>, restorationSource: (session: URI) => Promise<IAgentHostCredentialSource | undefined>): Promise<void> {
-		if (this._isSessionRestored(owner)) {
+		if (this._isSessionRestored(owner) && this._stateManager.getDefaultChatState(owner)) {
 			return;
 		}
 		const ownerUri = URI.parse(owner);
@@ -12910,7 +12916,7 @@ export class AgentService extends Disposable implements IAgentService {
 	}
 
 	/**
-	 * Whether `session` is restored in full: loaded, and not with its data only for a move (C15). A session a move holds
+	 * Whether `session` has usable metadata, rather than data held only for a move (C15). A session a move holds
 	 * is restored by {@link restoreSession} once the move ends, so a caller that would use its state restores it instead.
 	 *
 	 * Sites still reading loaded state directly, on purpose: archiving and read/archive toggles
@@ -15235,11 +15241,20 @@ export class AgentService extends Disposable implements IAgentService {
 		return this._resourceProviders.list(uri);
 	}
 
-	async restoreSession(session: URI, onRestoreStart?: (joinedRestore: boolean) => void, credentials?: IAgentHostCredentialSource, trigger: AgentHostLegacyMigrationTrigger = 'other'): Promise<void> {
+	restoreSession(session: URI, onRestoreStart?: (joinedRestore: boolean) => void, credentials?: IAgentHostCredentialSource, trigger: AgentHostLegacyMigrationTrigger = 'other'): Promise<void> {
+		return this._restoreSession(session, 'full', onRestoreStart, credentials, trigger);
+	}
+
+	/** Restores ownership, configuration and catalog metadata without opening the default conversation. */
+	restoreSessionMetadata(session: URI, credentials?: IAgentHostCredentialSource): Promise<void> {
+		return this._restoreSession(session, 'metadata', undefined, credentials);
+	}
+
+	private async _restoreSession(session: URI, kind: 'full' | 'metadata', onRestoreStart?: (joinedRestore: boolean) => void, credentials?: IAgentHostCredentialSource, trigger: AgentHostLegacyMigrationTrigger = 'other'): Promise<void> {
 		// An identity-mapped session is one session; restoring its storage spelling would register a second state that peers and catalog ownership are not recorded under.
 		const runtimeSession = this._orchestratorDatabase.toRuntimeSession(session.toString());
 		if (runtimeSession !== session.toString()) {
-			return this.restoreSession(URI.parse(runtimeSession), onRestoreStart, credentials, trigger);
+			return this._restoreSession(URI.parse(runtimeSession), kind, onRestoreStart, credentials, trigger);
 		}
 		const sessionStr = session.toString();
 		await this._scratchFoldersLoaded;
@@ -15260,10 +15275,17 @@ export class AgentService extends Disposable implements IAgentService {
 		if (inFlight) {
 			onRestoreStart?.(true);
 			this._logService.trace(`[AgentService] restoreSession: joining in-flight restore for ${sessionStr}`);
-			return inFlight;
+			await inFlight;
+			if (kind === 'full') {
+				await this._resolveRestoredSessionHistory(sessionStr, credentials);
+			}
+			return;
 		}
 
 		if (this._stateManager.getSessionState(sessionStr)) {
+			if (kind === 'full') {
+				await this._resolveRestoredSessionHistory(sessionStr, credentials);
+			}
 			this._sessionResidency.touch(session);
 			await this._sessionResidency.reconcile();
 			return;
@@ -15271,7 +15293,7 @@ export class AgentService extends Disposable implements IAgentService {
 
 		onRestoreStart?.(false);
 		this._logService.trace(`[AgentService] restoreSession start: ${sessionStr}`);
-		const restore = this._doRestoreSession(session, sessionStr, credentials, trigger);
+		const restore = this._doRestoreSession(session, sessionStr, credentials, trigger, kind);
 		this._restoreSessionInFlight.set(sessionStr, restore);
 		this._chatOwnership.trackRestore(restore);
 		try {
@@ -15284,8 +15306,12 @@ export class AgentService extends Disposable implements IAgentService {
 				this._catalogReconciliationService.wakeParkedSessions(sessionStr);
 				this._catalogReconciliationService.schedule();
 			}
-			// Copies of moved chats' attachments that waited to read the chats' messages (Block 4b).
-			this._attachmentMigration.resumeSession(sessionStr);
+			if (kind === 'full') {
+				await this._resolveRestoredSessionHistory(sessionStr, credentials);
+			}
+			if (this._stateManager.getDefaultChatState(sessionStr)) {
+				this._attachmentMigration.resumeSession(sessionStr);
+			}
 			this._sessionResidency.touch(session);
 			await this._sessionResidency.reconcile();
 			this._logService.trace(`[AgentService] restoreSession done: ${sessionStr}`);
@@ -15293,6 +15319,14 @@ export class AgentService extends Disposable implements IAgentService {
 			if (this._restoreSessionInFlight.get(sessionStr) === restore) {
 				this._restoreSessionInFlight.delete(sessionStr);
 			}
+		}
+	}
+
+	private async _resolveRestoredSessionHistory(session: string, credentials?: IAgentHostCredentialSource): Promise<void> {
+		const chat = this._stateManager.getDefaultChat(session);
+		if (chat !== undefined && !this._stateManager.getChatState(chat)) {
+			await this._stateManager.resolveChatState(chat, credentials);
+			this._changesetCoordinator.onChatAvailable(chat);
 		}
 	}
 
@@ -15399,7 +15433,7 @@ export class AgentService extends Disposable implements IAgentService {
 		}
 	}
 
-	private async _doRestoreSession(session: URI, sessionStr: string, credentials?: IAgentHostCredentialSource, trigger: AgentHostLegacyMigrationTrigger = 'other'): Promise<void> {
+	private async _doRestoreSession(session: URI, sessionStr: string, credentials?: IAgentHostCredentialSource, trigger: AgentHostLegacyMigrationTrigger = 'other', kind: 'full' | 'metadata' = 'full'): Promise<void> {
 		// A passive metadata update in progress finishes before this restore reads the state it writes.
 		await this._passiveMetadataSequencer.queue(sessionStr, async () => { });
 		if (this._stateManager.getSessionState(sessionStr)) {
@@ -15540,7 +15574,21 @@ export class AgentService extends Disposable implements IAgentService {
 				}
 			}
 			migrationStage = 'restore';
-			const facts = await this._restoreSessionState(agent, session, sessionStr, { kind: 'full' }, adopted, external, registeredSession?.source ?? 'restore', awaitCatalogReadable, !!registeredSession, adoption.worktree, adoption.listVisible, credentials);
+			const restoreState = (load: SessionLoad) => this._restoreSessionState(agent, session, sessionStr, load, adopted, external, registeredSession?.source ?? 'restore', awaitCatalogReadable, !!registeredSession, adoption.worktree, adoption.listVisible, credentials);
+			let facts;
+			if (kind === 'metadata' && !adopted && registeredSession && await this._canLoadSessionMetadata(session)) {
+				try {
+					facts = await restoreState({ kind: 'metadata', registration: registeredSession });
+				} catch (error) {
+					if (!(error instanceof SessionDataUnavailableError)) {
+						throw error;
+					}
+					this._logService.trace(`[AgentService] Falling back to full restore: ${error.message}`);
+					facts = await restoreState({ kind: 'full' });
+				}
+			} else {
+				facts = await restoreState({ kind: 'full' });
+			}
 			migrationStage = 'annotations';
 			await this._restoreAnnotations(session);
 			if (adopted) {
@@ -15670,14 +15718,14 @@ export class AgentService extends Disposable implements IAgentService {
 			throw new Error(`Adoption title and source must be provided together for ${sessionStr}`);
 		}
 		this._logService.trace(`[AgentService] restore: reading provider metadata for ${sessionStr}`);
-		let meta = load.kind === 'dataForMove'
-			? await this._readSessionMetadataForMove(agent, session, load.registration)
+		let meta = load.kind !== 'full'
+			? await this._readSessionMetadataWithoutActivation(agent, session, load.registration)
 			: await this._getSessionMetadataForRestore(agent, session, external);
-		if (!meta && load.kind === 'dataForMove') {
+		if (!meta && load.kind !== 'full') {
 			// Reading it passively said nothing (a lazy provider not started yet); a full restore may start it.
 			throw new SessionDataUnavailableError(sessionStr, 'its agent has no metadata for it without starting');
 		}
-		if (meta && load.kind === 'dataForMove' && !meta.workingDirectories?.length) {
+		if (meta && load.kind !== 'full' && !meta.workingDirectories?.length && (load.kind === 'dataForMove' || !readSessionWorkspaceless(meta._meta))) {
 			// A lazy provider's passive answer (registry timestamps only) isn't what a restore reads: its folders decide the
 			// session's workspace and config, so a session whose agent reports none without starting is restored in full.
 			throw new SessionDataUnavailableError(sessionStr, 'its agent reports no folders for it without starting');
@@ -15776,7 +15824,7 @@ export class AgentService extends Disposable implements IAgentService {
 		if (normalizedCatalog && !normalizedDefault) {
 			throw new Error(`Missing normalized default chat while restoring ${sessionStr}`);
 		}
-		if (load.kind === 'dataForMove' && !normalizedCatalog) {
+		if (load.kind !== 'full' && !normalizedCatalog) {
 			throw new SessionDataUnavailableError(sessionStr, 'its chat list is not normalized');
 		}
 		const cachedChatCatalog = await cachedChatCatalogPromise;
@@ -16021,7 +16069,7 @@ export class AgentService extends Disposable implements IAgentService {
 		}
 		defaultChatIsRead ??= isRead;
 
-		// Reading a conversation starts its agent's runtime (an SDK session resume, its MCP servers): a move needs none (C15).
+		// Reading a conversation can start its runtime; metadata consumers must leave it unresolved.
 		let turns: readonly Turn[] = [];
 		if (load.kind === 'full') {
 			try {
@@ -16123,7 +16171,6 @@ export class AgentService extends Disposable implements IAgentService {
 				defaultChatConfig,
 			});
 		} else {
-			// Registered like a restored peer chat: once a move made it another session's chat, it resolves as one.
 			this._stateManager.restoreSessionData(summary, chatStorageResource, {
 				title: defaultChatTitle,
 				modifiedAt: defaultChatModifiedAt,
@@ -16132,8 +16179,10 @@ export class AgentService extends Disposable implements IAgentService {
 				draft: restoredDraft,
 				config: defaultChatConfig,
 				providerData: defaultChatProviderData,
-				resolver: (providerData, storageResource, credentials) => this._materializeRestoredPeerChat(defaultChatUri, providerData, storageResource, credentials),
-			});
+				resolver: (providerData, storageResource, credentials) => load.kind === 'metadata'
+					? this._materializeRestoredDefaultChat(session, defaultChatUri, providerData, storageResource, recordedStorage, credentials)
+					: this._materializeRestoredPeerChat(defaultChatUri, providerData, storageResource, credentials),
+			}, load.kind === 'dataForMove');
 		}
 		if (normalizedDefault?.metadata?.changes !== undefined) {
 			this._stateManager.setChatSummaryChanges(normalizedDefault.chat, normalizedDefault.metadata.changes);
@@ -16173,12 +16222,7 @@ export class AgentService extends Disposable implements IAgentService {
 		// Discovered from the default chat's turns, which a load for a move doesn't read: a move takes a chat's private
 		// chats by their recorded parent in the database, and those not loaded load with the session later (C15).
 		if (load.kind === 'full') {
-			try {
-				await this._registerRestoredSubagentSummaries(agent, session, mergedTurns, recordedStorage);
-			} catch (error) {
-				this._logService.warn(`[AgentService] Restored private chat admission deferred for ${sessionStr}`, error);
-				this._queueRestoredSubagentAdmissionRetry(agent, session, mergedTurns, recordedStorage);
-			}
+			await this._restorePrivateChatSummaries(agent, session, mergedTurns, recordedStorage);
 		}
 
 		// Register persisted peer-chat catalog metadata. Their provider backings
@@ -16194,7 +16238,7 @@ export class AgentService extends Disposable implements IAgentService {
 		// active-session autorun subscribing in parallel with the
 		// chat-view); now that `summary.workingDirectory` is populated,
 		// re-triggering the refresh dispatches to the compute path.
-		if (load.kind === 'full') {
+		if (load.kind !== 'dataForMove') {
 			this._changesetCoordinator.onSessionRestored(sessionStr);
 		}
 
@@ -16266,6 +16310,61 @@ export class AgentService extends Disposable implements IAgentService {
 			hasWorktree: adoptedWorktree,
 			workingDirectoryCount: meta.workingDirectories?.length ?? 0,
 		};
+	}
+
+	private async _restorePrivateChatSummaries(agent: IAgent, session: URI, turns: readonly Turn[], recordedStorage: ReadonlyMap<string, string>, isCurrent: () => boolean = () => true): Promise<void> {
+		try {
+			await this._registerRestoredSubagentSummaries(agent, session, turns, recordedStorage, isCurrent);
+		} catch (error) {
+			this._logService.warn(`[AgentService] Restored private chat admission deferred for ${session.toString()}`, error);
+			if (isCurrent()) {
+				this._queueRestoredSubagentAdmissionRetry(agent, session, turns, recordedStorage);
+			}
+		}
+	}
+
+	private async _materializeRestoredDefaultChat(session: URI, chat: URI, providerData: string | undefined, storageResource: string, recordedStorage: ReadonlyMap<string, string>, credentials?: IAgentHostCredentialSource): Promise<{ turns: Turn[] }> {
+		const sessionKey = session.toString();
+		const isCurrentChat = this._stateManager.captureChatValidity(chat.toString());
+		await this._restoreSessionInFlight.get(sessionKey);
+		if (!isCurrentChat()) {
+			throw new RestoredPeerChatUnavailableError(chat.toString(), 'it was invalidated before reading history');
+		}
+		if (this._chatOwnership.getChatOwner(chat.toString()) !== sessionKey || !this._chatOwnership.isDefaultChat(sessionKey, chat.toString())) {
+			return this._materializeRestoredPeerChat(chat, providerData, storageResource, credentials);
+		}
+		const isCurrent = () => isCurrentChat() && this._chatOwnership.getChatOwner(chat.toString()) === sessionKey && this._chatOwnership.isDefaultChat(sessionKey, chat.toString());
+		const agent = this._providerService.getProviderForChat(session, chat);
+		if (!agent) {
+			throw new Error(`No agent provider for restored chat: ${chat.toString()}`);
+		}
+		const context = { ...this._chatContext(session, chat, storageResource), ...(credentials ? { credentials } : {}) };
+		const materialized = await agent.materializeChat(chat, context, providerData);
+		if (!isCurrent()) {
+			throw new RestoredPeerChatUnavailableError(chat.toString(), 'it was invalidated while materializing');
+		}
+		if (providerData === undefined && materialized?.providerData !== undefined) {
+			await this._persistDefaultChatBacking({ session, chat: materialized, defaultChat: chat });
+		}
+		const providerTurns = await this._getChatMessages(agent, chat, session, true, URI.parse(storageResource), undefined, undefined, credentials);
+		const turns = await this._interleaveLocalTurns(sessionKey, chat.toString(), providerTurns);
+		if (!isCurrent()) {
+			throw new RestoredPeerChatUnavailableError(chat.toString(), 'it was invalidated while reading history');
+		}
+		this._serverToolHost.advertise(sessionKey);
+		await this._restorePrivateChatSummaries(agent, session, turns, recordedStorage, isCurrent);
+		if (!isCurrent()) {
+			throw new RestoredPeerChatUnavailableError(chat.toString(), 'it was invalidated while restoring private chats');
+		}
+		try {
+			const customizations = await agent.getChatCustomizations(chat, this._chatContext(session, chat, storageResource), this._hostCustomizations(session));
+			if (isCurrent() && customizations.length > 0) {
+				this._stateManager.setSessionCustomizations(sessionKey, customizations);
+			}
+		} catch (error) {
+			this._logService.error('[AgentService] restoreSession: failed to resolve chat customizations', error);
+		}
+		return { turns };
 	}
 
 	/** Restores authoritative central peer membership after importing cooling-period legacy changes. */
@@ -17108,11 +17207,11 @@ export class AgentService extends Disposable implements IAgentService {
 	}
 
 	/** A session's metadata as the session list reads it, without starting its agent (C15); `undefined` when that says nothing. */
-	private async _readSessionMetadataForMove(agent: IAgent, session: URI, registration: IRegisteredSession): Promise<IAgentSessionMetadata | undefined> {
+	private async _readSessionMetadataWithoutActivation(agent: IAgent, session: URI, registration: IRegisteredSession): Promise<IAgentSessionMetadata | undefined> {
 		try {
 			return await this._withWorktreeProject(session, await this._registeredSessionMetadata(agent, session, false, registration));
 		} catch (error) {
-			this._logService.warn(`[AgentService] Failed to read the metadata of ${session.toString()} for a move`, error);
+			this._logService.warn(`[AgentService] Failed to read passive metadata of ${session.toString()}`, error);
 			return undefined;
 		}
 	}
@@ -17503,7 +17602,7 @@ export class AgentService extends Disposable implements IAgentService {
 		const parentSessionKey = parentSession.toString();
 		try {
 			await this._restoreSessionInFlight.get(parentSessionKey);
-			if (!this._isSessionRestored(parentSessionKey)) {
+			if (!this._isSessionRestored(parentSessionKey) || !this._stateManager.getDefaultChatState(parentSessionKey)) {
 				await this.restoreSession(parentSession, undefined, credentials);
 			}
 		} catch {
@@ -17623,7 +17722,7 @@ export class AgentService extends Disposable implements IAgentService {
 	private async _doRestoreSubagentSession(subagentUri: string, parentSession: URI, credentials?: IAgentHostCredentialSource): Promise<void> {
 		// Ensure the parent session is loaded first
 		const parentSessionKey = parentSession.toString();
-		if (!this._isSessionRestored(parentSessionKey)) {
+		if (!this._isSessionRestored(parentSessionKey) || !this._stateManager.getDefaultChatState(parentSessionKey)) {
 			try {
 				await this.restoreSession(parentSession, undefined, credentials);
 			} catch {

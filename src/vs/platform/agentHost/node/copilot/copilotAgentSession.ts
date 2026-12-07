@@ -114,7 +114,7 @@ import { buildCopilotSystemNotification, getCopilotSubagentDisplayNames } from '
 import { parseLeadingSlashCommand } from '../../common/agentHostSlashCommand.js';
 import type { IUnsandboxedCommandConfirmationRequest, ShellManager } from './copilotShellTools.js';
 import { NonPtyShellTerminalStreams, type INonPtyShellToolCompletion } from './copilotNonPtyShellTerminals.js';
-import { readCopilotSessionEvents, restoreStoredShellOutputs } from './copilotSessionHistory.js';
+import { readCopilotSessionEventPages, readCopilotSessionEvents, restoreStoredShellOutputs } from './copilotSessionHistory.js';
 import { CopilotGrepSearchNudge } from './copilotGrepSearchNudge.js';
 import { createHookFailureNotification, createHookWarningNotification, createPromptBlockedNotification, CopilotHookWarnings } from './copilotHookNotices.js';
 import { CopilotHookToolDenials } from './copilotHookToolDenials.js';
@@ -143,7 +143,7 @@ import { CopilotMcpServerLogs } from './copilotMcpServerLogs.js';
 import { applyMcpServerRuntimeStates, buildMcpChannel, buildMcpTopLevelCustomizationId, getMcpServerCustomizations, McpCustomizationController, mcpSkillDisplayName, type IMcpServerProvenance, type IMcpSkill, type ISdkMcpServer } from '../shared/mcpCustomizationController.js';
 import { getSdkMcpServerEnablement, resolveCustomizationEnablement, targetForMcpServer, targetForMcpSkill } from '../shared/customizationEnablementGate.js';
 import { readCustomizationDiscoveryMeta } from '../../common/meta/customizationDiscoveryMeta.js';
-import { appendSdkToolResultContent, getSdkMcpResultMeta, getSdkToolResultContent, getSdkToolResultText, mapSessionEvents, persistSdkToolResultResources } from './mapSessionEvents.js';
+import { appendSdkToolResultContent, getSdkMcpResultMeta, getSdkToolResultContent, getSdkToolResultText, isCopilotRootPrompt, mapSessionEvents, persistSdkToolResultResources } from './mapSessionEvents.js';
 import { getCopilotCompletionReferences, storeCopilotCompletionReferences, type ICopilotCompletionReference } from './copilotCompletionReferenceHistory.js';
 import { withPermissionDiff } from '../../common/meta/agentPermissionRequestMeta.js';
 import { COPILOT_FUSION_PHASE_AGENT_NAME, CopilotFusionProgress, formatFusionReviewContent, getFusionPhaseToolCallId, isProvisionalFusionConversationEvent, type CopilotFusionEvent, type FusionPhasePresentation, type ICopilotFusionProgressUpdate } from './copilotFusionProgress.js';
@@ -5537,7 +5537,7 @@ export class CopilotAgentSession extends Disposable {
 			});
 			this._launchMcpRestartObserver = undefined;
 			for (const event of this._unattachedMcpRestarts.splice(0)) {
-				void reportCopilotRuntimeRestart(this._telemetryService, event, this.completedTurnHistory);
+				void reportCopilotRuntimeRestart(this._telemetryService, event, () => this.completedTurnHistory);
 			}
 			this._subscribeToEvents(this._wrapperDisposables);
 			this._subscribeToSdkEvents(this._wrapperDisposables);
@@ -5564,8 +5564,12 @@ export class CopilotAgentSession extends Disposable {
 				if (this._store.isDisposed) {
 					throw new CancellationError();
 				}
-				// Warm the persisted-event reconstruction so canonical subagent names are known before the next turn labels agent reads.
-				this._getMappedEvents().catch(() => { /* surfaced to whichever caller reads the messages */ });
+				// Live events need names before any transcript consumer opens the resumed chat.
+				this._seedResumedSubagentNames().catch(err => {
+					if (!isCancellationError(err)) {
+						this._logService.warn(`[Copilot:${this.sessionId}] Failed to read resumed subagent names: ${getErrorMessage(err)}`);
+					}
+				});
 			}
 			if (!this._requiresRestartAfterTelemetryRevocation) {
 				this._adoptLaunchConnectorReconcile(wrapper, launchConnectorReconcile);
@@ -5580,7 +5584,7 @@ export class CopilotAgentSession extends Disposable {
 		void reportCopilotRuntimeRestart(this._telemetryService, {
 			...createCopilotFailureCorrelation(this.resourceUri, this._chatChannelUri, this._turnId, this.sessionId, this.currentTurnClientContext),
 			kind: 'sdkSession', cause: 'telemetryRevoked', firstTurn: !this.hasCompletedTurn, phase: 'idle',
-		}, this.completedTurnHistory);
+		}, () => this.completedTurnHistory);
 		await this._disconnectAndClearWrapper();
 		if (this._store.isDisposed) {
 			throw new CancellationError();
@@ -8823,11 +8827,29 @@ export class CopilotAgentSession extends Disposable {
 
 	async getSubagentMessages(parentToolCallId: string): Promise<readonly Turn[]> {
 		const result = await this._getMappedEvents('all');
-		const turns = result.subagentTurnsByToolCallId.get(parentToolCallId) ?? [];
-		return turns;
+		return result.subagentTurnsByToolCallId.get(parentToolCallId) ?? [];
 	}
 
-	/** Parent restoration excludes child transcripts; the full interleaved replay is shared by child reads on demand. */
+	/** Resolves fork bookkeeping from the journal, without reconstructing a known user turn. */
+	async getForkTurnId(turnId: string): Promise<string | undefined> {
+		const cached = this._mappedEventsMemo.get('primary');
+		if (cached) {
+			const { turns } = await cached;
+			return turns.find(turn => turn.id === turnId)?.id ?? turns.at(-1)?.id;
+		}
+		let found = false;
+		const events = await readCopilotSessionEvents(cursor => this._awaitControlPlaneRpc('rpc.eventLog.read', this._wrapper.session.rpc.eventLog.read({
+			cursor, max: 1000, direction: 'backward', agentScope: 'primary', includeEphemeral: false,
+		})), this._lifetimeCts.token, page => found = page.some(event => isCopilotRootPrompt(event) && event.id === turnId));
+		if (found) {
+			return turnId;
+		}
+		// Non-user and missing IDs keep the mapper's exact fallback semantics, using the same read.
+		const { turns } = await this._mapHistoryEvents(events);
+		return turns.find(turn => turn.id === turnId)?.id ?? turns.at(-1)?.id;
+	}
+
+	/** Filters do not seek archived history, so every child shares one full reconstruction per log generation. */
 	private readonly _mappedEventsMemo = new Map<'primary' | 'all', Promise<IMappedSessionEvents>>();
 
 	private _getMappedEvents(agentScope: 'primary' | 'all' = 'primary'): Promise<IMappedSessionEvents> {
@@ -8850,7 +8872,12 @@ export class CopilotAgentSession extends Disposable {
 		const events = await this._grepSearchNudge.trackHistory(readCopilotSessionEvents(cursor => this._awaitControlPlaneRpc('rpc.eventLog.read', this._wrapper.session.rpc.eventLog.read({
 			cursor, max: 1000, direction: 'backward', agentScope, includeEphemeral: false,
 		})), this._lifetimeCts.token));
-		this._seedSubagentDisplayNames(events);
+		return this._mapHistoryEvents(events);
+	}
+
+	private async _mapHistoryEvents(events: SessionEvent[]): Promise<IMappedSessionEvents> {
+		const agentDisplayNames = getCopilotSubagentDisplayNames(events);
+		this._seedSubagentDisplayNames(events, agentDisplayNames);
 		this._logService.trace(`[Copilot:${this.sessionId}] Read ${events.length} persisted event(s); reconstructing turns`);
 		return this._withDatabase(async db => {
 			const result = await mapSessionEvents(this._storageUri, db, events, this._chatChannelUri, this._ownerSessionUri, this._pathMapper, {
@@ -8862,6 +8889,7 @@ export class CopilotAgentSession extends Disposable {
 				model: this._launchPlan.kind === 'create'
 					? this._launchPlan.model
 					: this._launchPlan.fallback.model,
+				agentDisplayNames,
 				...(this._detectInterruptedTurnOnRestore ? {
 					interruptedTurnError: {
 						errorType: 'executionInterrupted',
@@ -8884,20 +8912,74 @@ export class CopilotAgentSession extends Disposable {
 		], this._storageUri, this._ownerSessionUri, db);
 	}
 
-	private _seedSubagentDisplayNames(events: readonly SessionEvent[]): void {
+	private _seedSubagentDisplayNames(events: readonly SessionEvent[], displayNames: ReadonlyMap<string, string> = getCopilotSubagentDisplayNames(events)): void {
 		for (const event of events) {
 			if ((event.type === 'subagent.started' || event.type === 'subagent.completed' || event.type === 'subagent.failed') && event.agentId) {
 				this._subagents.seedToolCallId(event.agentId, event.data.toolCallId);
 			}
 		}
-		for (const [agentId, displayName] of getCopilotSubagentDisplayNames(events)) {
+		for (const [agentId, displayName] of displayNames) {
 			this._subagents.seedDisplayName(agentId, displayName);
 		}
 	}
 
-	/** Drop the memoized event reconstruction; the next read rebuilds it. */
+	/** Seeds resumed subagent names without retaining a transcript, yielding to any full reconstruction. */
+	private async _seedResumedSubagentNames(): Promise<void> {
+		if (this._mappedEventsMemo.size > 0) {
+			return;
+		}
+		const pages: SessionEvent[][] = [];
+		await readCopilotSessionEventPages(cursor => this._awaitControlPlaneRpc('rpc.eventLog.read', this._wrapper.session.rpc.eventLog.read({
+			cursor, max: 1000, direction: 'backward', agentScope: 'primary',
+			types: ['subagent.started', 'subagent.completed', 'subagent.failed', 'system.notification', 'tool.execution_start', 'assistant.message'], includeEphemeral: false,
+		})), this._lifetimeCts.token, events => {
+			if (this._mappedEventsMemo.size > 0) {
+				return false;
+			}
+			pages.push(events.flatMap((event): SessionEvent[] => {
+				if (event.type === 'assistant.message') {
+					const toolRequests = event.data.toolRequests?.filter(request => getToolKind(request.name) === 'subagent')
+						.map(request => ({ ...request, arguments: { description: getSubagentMetadata(request.arguments).description ?? '' } }));
+					return toolRequests?.length ? [{ ...event, data: { messageId: event.data.messageId, content: '', toolRequests } }] : [];
+				}
+				if (event.type === 'tool.execution_start') {
+					return getToolKind(event.data.toolName) === 'subagent'
+						? [{ ...event, data: { toolCallId: event.data.toolCallId, toolName: event.data.toolName, arguments: { description: getSubagentMetadata(event.data.arguments).description ?? '' } } }]
+						: [];
+				}
+				return event.type === 'system.notification' ? [{ ...event, data: { content: '', kind: event.data.kind } }] : [event];
+			}));
+		});
+		if (this._mappedEventsMemo.size === 0) {
+			this._seedSubagentDisplayNames(pages.reverse().flat());
+		}
+	}
+
+	/** Drop the memoized parent and subagent reconstructions; the next read rebuilds them. */
 	private _invalidateMappedEvents(): void {
 		this._mappedEventsMemo.clear();
+	}
+
+	/** Three recent root prompts suffice to disqualify a nudge; shorter histories are read completely. */
+	private async _readResumedGrepNudgeHistory(token: CancellationToken): Promise<readonly SessionEvent[]> {
+		const reconstruction = this._mappedEventsMemo.get('primary') ?? this._mappedEventsMemo.get('all');
+		if (reconstruction) {
+			await reconstruction;
+			return [];
+		}
+		const pages: SessionEvent[][] = [];
+		const ids = new Set<string>();
+		await readCopilotSessionEventPages(cursor => this._awaitControlPlaneRpc('rpc.eventLog.read', this._wrapper.session.rpc.eventLog.read({
+			cursor, max: 10, direction: 'backward', agentScope: 'primary', types: ['user.message'], includeEphemeral: false,
+		})), token, page => {
+			const prompts = page.filter(event => event.type === 'user.message' && !event.agentId && !isSyntheticUserMessage(event));
+			for (const event of prompts) {
+				ids.add(event.id);
+			}
+			pages.push(prompts);
+			return ids.size < 3;
+		});
+		return pages.reverse().flat();
 	}
 
 	async abort(): Promise<void> {
@@ -9486,7 +9568,7 @@ export class CopilotAgentSession extends Disposable {
 				phase: !turn ? 'idle' : turn.activeSdkTurnId ? 'inTurn' : 'turnPrepare',
 			};
 			if (this._wrapper) {
-				void reportCopilotRuntimeRestart(this._telemetryService, event, this.completedTurnHistory);
+				void reportCopilotRuntimeRestart(this._telemetryService, event, () => this.completedTurnHistory);
 			} else {
 				this._unattachedMcpRestarts.push(event);
 			}
@@ -11840,7 +11922,7 @@ export class CopilotAgentSession extends Disposable {
 					additionalContext: restriction,
 				};
 			}
-			const nudge = this._wrapper && await this._grepSearchNudge.evaluate(input, this._wrapper.session, this._lifetimeCts.token);
+			const nudge = this._wrapper && await this._grepSearchNudge.evaluate(input, this._wrapper.session, this._lifetimeCts.token, token => this._readResumedGrepNudgeHistory(token));
 			if (nudge) {
 				return nudge;
 			}
@@ -14706,7 +14788,10 @@ export class CopilotAgentSession extends Disposable {
 		}
 	}
 
-	/** Invalidates both history scopes when persisted events change, while coalescing idle reads within each scope. */
+	/**
+	 * Invalidates the parent and every subagent reconstruction when persisted events change, so reads between
+	 * changes share them. Any event can change a subagent chat: the parent's events complete and annotate it.
+	 */
 	private _subscribeForMemoInvalidation(store: DisposableStore = this._store): void {
 		const wrapper = this._wrapper;
 		const invalidate = () => this._invalidateMappedEvents();

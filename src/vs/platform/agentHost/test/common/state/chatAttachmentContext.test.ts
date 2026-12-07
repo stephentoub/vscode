@@ -5,7 +5,7 @@
 
 import assert from 'assert';
 import { ensureNoDisposablesAreLeakedInTestSuite } from '../../../../../base/test/common/utils.js';
-import { boundChatTranscriptTurns, formatChatTranscript, MAX_CHAT_ATTACHMENT_EXCERPT_CHARS, resolveChatAttachment } from '../../../common/state/chatAttachmentContext.js';
+import { boundChatTranscriptTurns, formatChatTranscript, formatChatTranscriptTail, MAX_CHAT_ATTACHMENT_EXCERPT_CHARS, resolveChatAttachment } from '../../../common/state/chatAttachmentContext.js';
 import { MessageAttachmentKind, MessageKind, ResponsePartKind, TurnState, type Turn } from '../../../common/state/sessionState.js';
 import { type MessageChatAttachment } from '../../../common/state/protocol/state.js';
 
@@ -48,6 +48,45 @@ suite('chatAttachmentContext', () => {
 	test('formatChatTranscript renders user + assistant text only (ignores tool calls)', () => {
 		const text = formatChatTranscript([turn('t1', 'hi', 'hello'), turn('t2', 'more', 'sure')]);
 		assert.strictEqual(text, 'User: hi\n\nAssistant: hello\n\nUser: more\n\nAssistant: sure');
+	});
+
+	test('formatChatTranscriptTail matches the full transcript tail without formatting discarded turns', () => {
+		const unread: Turn = { ...turn('t0', 'never', 'formatted'), get message(): Turn['message'] { throw new Error('discarded turn was formatted'); } };
+		const turns = [turn('t1', 'q'.repeat(400), 'a'.repeat(400)), turn('t2', 'q'.repeat(300), 'a'.repeat(298)), turn('t3', 'short', 'reply')];
+		const full = formatChatTranscript(turns);
+		const maxima = [10, 648, 1000, full.length - 1, full.length, 2000];
+		assert.deepStrictEqual(
+			maxima.map(max => formatChatTranscriptTail(max < full.length ? [unread, ...turns] : turns, max)),
+			maxima.map(max => ({ text: full.slice(Math.max(0, full.length - max)), truncated: full.length > max })),
+		);
+	});
+
+	test('formatChatTranscriptTail preserves whitespace across markdown parts', () => {
+		const fragments = [
+			[' \n', '  a', '  ', 'b \n', ' \n'],
+			[' '.repeat(200), ' ', 'a', ' '.repeat(200)],
+			['a', ' '.repeat(200), 'b', ' '.repeat(200)],
+			[' \n', '   ', '\t'],
+		];
+		for (const content of fragments) {
+			const value = turn('t1', ' question ', '');
+			value.responseParts = content.map((part, i) => ({ kind: ResponsePartKind.Markdown, id: `m${i}`, content: part }));
+			const full = formatChatTranscript([value]);
+			const maxima = [0, 1, 10, 25, full.length, full.length + 1];
+			assert.deepStrictEqual(
+				maxima.map(max => formatChatTranscriptTail([value], max)),
+				maxima.map(max => ({ text: full.slice(Math.max(0, full.length - max)), truncated: full.length > max })),
+			);
+		}
+	});
+
+	test('formatChatTranscriptTail skips discarded parts within the selected turn', () => {
+		const value = turn('t1', '', '');
+		value.responseParts = [
+			{ kind: ResponsePartKind.Markdown, id: 'old', get content(): string { throw new Error('discarded part was formatted'); } },
+			{ kind: ResponsePartKind.Markdown, id: 'recent', content: 'recent'.repeat(1000) },
+		];
+		assert.deepStrictEqual(formatChatTranscriptTail([value], 12), { text: 'recentrecent', truncated: true });
 	});
 
 	test('resolveChatAttachment points at the referenced chat and inlines a short transcript whole', () => {

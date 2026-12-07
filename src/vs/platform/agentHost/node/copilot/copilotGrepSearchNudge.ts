@@ -27,6 +27,7 @@ export class CopilotGrepSearchNudge extends Disposable {
 	private readonly _userMessageIds = new Set<string>();
 	private _historyGeneration = 0;
 	private _evaluatedMessageId: string | undefined;
+	private _pendingHistory: Promise<readonly SessionEvent[]> | undefined;
 	private readonly _experimentTrigger: AgentHostSettingExperimentTrigger;
 
 	constructor(
@@ -73,16 +74,34 @@ export class CopilotGrepSearchNudge extends Disposable {
 		this._userMessageIds.clear();
 		this._historyKnown = false;
 		this._evaluatedMessageId = undefined;
+		this._pendingHistory = undefined;
 	}
 
-	async evaluate(input: PreToolUseHookInput, session: CopilotSession, token: CancellationToken): Promise<PreToolUseHookOutput> {
+	async evaluate(input: PreToolUseHookInput, session: CopilotSession, token: CancellationToken, readResumedHistory?: (token: CancellationToken) => Promise<readonly SessionEvent[]>): Promise<PreToolUseHookOutput> {
 		if (input.agentId || input.sessionId !== session.sessionId
 			|| (input.toolName !== CopilotToolName.Grep && input.toolName !== CopilotToolName.Rg)) {
 			return undefined;
 		}
 
-		if (!this._historyKnown || !this._messageId || this._userMessageIds.size >= 3
-			|| this._configurationService.getRootValue(copilotCliConfigSchema, CopilotCliConfigKey.SearchSubagent) !== true) {
+		if (this._userMessageIds.size >= 3 || this._configurationService.getRootValue(copilotCliConfigSchema, CopilotCliConfigKey.SearchSubagent) !== true) {
+			return undefined;
+		}
+		const deadline = Date.now() + LOOKUP_BUDGET_MS;
+		// Only an actual candidate needs resumed eligibility, in both experiment arms.
+		if (!this._historyKnown && this._historyGeneration === 0 && readResumedHistory) {
+			try {
+				await (this._pendingHistory ??= this.trackHistory(this._readWithinBudget(readResumedHistory, token, deadline)));
+			} catch (error) {
+				if (isCancellationError(error) || token.isCancellationRequested) {
+					this._pendingHistory = undefined;
+					throw new CancellationError();
+				}
+				this._logService.warn('[CopilotGrepSearchNudge] Could not read resumed eligibility; continuing through normal tool checks.', error);
+				this._pendingHistory = Promise.resolve([]);
+				return undefined;
+			}
+		}
+		if (!this._historyKnown || !this._messageId || this._userMessageIds.size >= 3) {
 			return undefined;
 		}
 
@@ -99,7 +118,6 @@ export class CopilotGrepSearchNudge extends Disposable {
 		// Reserve before awaiting so parallel calls share the one-lookup-per-message budget.
 		this._evaluatedMessageId = messageId;
 		const historyGeneration = this._historyGeneration;
-		const deadline = Date.now() + LOOKUP_BUDGET_MS;
 		let search: CurrentToolMetadata | undefined;
 		try {
 			const { tools } = await this._readWithinBudget(() => session.rpc.tools.getCurrentMetadata(), token, deadline);
@@ -136,7 +154,7 @@ export class CopilotGrepSearchNudge extends Disposable {
 		return { permissionDecision: 'deny', permissionDecisionReason: message, additionalContext: message };
 	}
 
-	private async _readWithinBudget<T extends object>(read: () => Promise<T>, token: CancellationToken, deadline: number): Promise<T> {
+	private async _readWithinBudget<T extends object>(read: (token: CancellationToken) => Promise<T>, token: CancellationToken, deadline: number): Promise<T> {
 		if (token.isCancellationRequested) {
 			throw new CancellationError();
 		}
@@ -147,7 +165,7 @@ export class CopilotGrepSearchNudge extends Disposable {
 		const store = new DisposableStore();
 		const cts = store.add(new CancellationTokenSource(token));
 		try {
-			const result = await raceTimeout(raceCancellationError(read(), cts.token), remaining);
+			const result = await raceTimeout(raceCancellationError(read(cts.token), cts.token), remaining);
 			if (!result) {
 				throw new Error('Grep nudge eligibility lookup timed out.');
 			}

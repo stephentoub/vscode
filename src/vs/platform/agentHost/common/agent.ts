@@ -1679,6 +1679,13 @@ export interface IAgentChats {
 	/** Reconstruct the turns for `chat` (used on restore). */
 	getMessages(chat: URI, context: AgentChatOperationContext): Promise<readonly Turn[]>;
 
+	/**
+	 * Return the first turn's message text as {@link getMessages} shows it, including empty or system-origin
+	 * messages. Providers can read just the required persisted prefix without starting a cold chat.
+	 * Other providers omit this and callers use the first turn {@link getMessages} returns.
+	 */
+	getFirstUserPrompt?(chat: URI, context: AgentChatOperationContext): Promise<string | undefined>;
+
 }
 
 /** Provider-native metadata events, before protocol translation. */

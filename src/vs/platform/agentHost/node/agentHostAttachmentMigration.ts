@@ -60,6 +60,14 @@ export class AgentHostAttachmentMigration extends Disposable {
 				this.schedule([chat]);
 			}
 		}));
+		this._register(this._stateManager.onDidResolveChatState(chat => {
+			const owner = this._chatOwnership.getChatOwner(chat);
+			if (owner !== undefined && this._chatOwnership.isDefaultChat(owner, chat)) {
+				this.resumeSession(owner);
+			} else if (this._awaiting.delete(chat)) {
+				this.schedule([chat]);
+			}
+		}));
 	}
 
 	private async _load(): Promise<void> {
@@ -161,9 +169,8 @@ export class AgentHostAttachmentMigration extends Disposable {
 		}
 		const copied = new Set(recorded?.origin === origin && recorded.storage === storage ? recorded.copied : []);
 		const owner = this._chatOwnership.getChatOwner(chat);
-		if (owner !== undefined && this._stateManager.isDataOnlySession(owner) && !this._stateManager.getChatState(chat)) {
-			// Its session was loaded for the move only, and opening the chat would start its agent (C15): it is copied
-			// when its session is restored.
+		if (owner !== undefined && !this._stateManager.getDefaultChatState(owner) && !this._stateManager.getChatState(chat)) {
+			// A metadata-only restore must not start the agent just to resume an attachment copy.
 			this._awaiting.add(chat);
 			return;
 		}

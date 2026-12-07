@@ -38,7 +38,7 @@ import { buildMcpResourceUri, buildToolResultResourceUri } from '../../common/mc
 import { ILogService } from '../../../log/common/log.js';
 import { LOCAL_MODEL_META_KEY } from '../../common/localModel.js';
 import { compactAutoModeResolved, createLocalModelTurnExecutionMeta } from '../../common/meta/agentUsageMeta.js';
-import { mergeCopilotCompletionReferences, readCopilotCompletionReferences } from './copilotCompletionReferenceHistory.js';
+import { mergeCopilotCompletionReferences, readCopilotCompletionReferences, type ICopilotCompletionReferenceMessage } from './copilotCompletionReferenceHistory.js';
 
 function tryStringify(value: unknown): string | undefined {
 	try {
@@ -91,6 +91,16 @@ function stripPromptScaffolding(text: string): string {
 	}
 	const inner = withoutAux.match(/<userRequest>([\s\S]*?)<\/userRequest>/) ?? withoutAux.match(/<user_query>([\s\S]*?)<\/user_query>/);
 	return inner ? inner[1].trim() : withoutAux.trim();
+}
+
+/** Whether `event` is a prompt that starts a root turn in {@link mapSessionEvents}. */
+export function isCopilotRootPrompt(event: SessionEvent): event is SessionEventPayload<'user.message'> {
+	return event.type === 'user.message' && !event.agentId && !isSyntheticUserMessage(event);
+}
+
+/** The message text {@link mapSessionEvents} gives the turn a prompt starts. */
+export function getCopilotPromptText(event: SessionEventPayload<'user.message'>, completionReference: ICopilotCompletionReferenceMessage | undefined): string {
+	return completionReference?.text ?? stripPromptScaffolding(event.data.content ?? '');
 }
 
 /**
@@ -361,6 +371,8 @@ export interface IMapSessionEventsOptions {
 	readonly interruptedTurnError?: ErrorInfo;
 	readonly resolveSkill?: SkillToolCallResolver;
 	readonly resolveSubagentChatUri?: (toolCallId: string) => string;
+	/** Precomputed subagent names; defaults to deriving them from the mapped events. */
+	readonly agentDisplayNames?: ReadonlyMap<string, string>;
 }
 
 function newTurnBuilder(id: string, text: string, options?: { attachments?: MessageAttachment[]; model?: ModelSelection; agent?: AgentSelection; origin?: MessageKind; startedAt?: string }): ITurnBuilder {
@@ -530,7 +542,7 @@ export async function mapSessionEvents(
 		return mapped ?? deprecatedParentToolCallId;
 	};
 	// Coordination calls can be persisted before the events that identify their recipients.
-	const agentDisplayNamesById = getCopilotSubagentDisplayNames(events);
+	const agentDisplayNamesById = options?.agentDisplayNames ?? getCopilotSubagentDisplayNames(events);
 	const toolTitlesByCallId = new Map<string, string>();
 	const toolIntentionsByCallId = new Map<string, string>();
 	const resolveAgentName: ToolAgentNameResolver = agentId => agentDisplayNamesById.get(agentId);
@@ -567,7 +579,7 @@ export async function mapSessionEvents(
 					}
 				}
 			}
-		} else if (event.type === 'user.message' && !event.agentId && !isSyntheticUserMessage(event)) {
+		} else if (isCopilotRootPrompt(event)) {
 			fusionMessageChunks.clear();
 		}
 	}
@@ -904,7 +916,7 @@ export async function mapSessionEvents(
 				const d = e.data;
 				const messageId = d.interactionId ?? '';
 				const completionReferenceMessage = completionReferences.get(e.id);
-				const content = completionReferenceMessage?.text ?? stripPromptScaffolding(d.content ?? '');
+				const content = getCopilotPromptText(e, completionReferenceMessage);
 				const attachments = mergeCopilotCompletionReferences(sdkAttachmentsToProtocol(d.attachments, pathMapper), completionReferenceMessage?.references);
 				// User messages carry no deprecated `parentToolCallId`; route
 				// sub-agent user messages by the envelope `agentId` only.

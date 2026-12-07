@@ -1650,19 +1650,19 @@ export class AgentHostStateManager extends Disposable {
 	}
 
 	/**
-	 * Registers a session's data for a chat move (C15) without its conversation: its catalog, chats and their summaries,
-	 * as {@link restoreSession} registers them, but with its default chat unresolved like a restored peer chat, resolved
-	 * by `defaultChat.resolver`. The session is never shown to clients ({@link getSnapshot} returns nothing for it or its
-	 * chats) and is removed after the move; opening it later restores it in full. See {@link isDataOnlySession}.
+	 * Restores metadata with an unresolved default chat, like a restored peer chat.
+	 * Move-only loads are hidden from clients and removed after the move.
 	 */
-	restoreSessionData(summary: SessionSummary & { readonly defaultChat: URI }, chatStorageResource: (session: URI, chat: URI, defaultChat: URI) => string, defaultChat: IDataOnlyDefaultChat): SessionState {
+	restoreSessionData(summary: SessionSummary & { readonly defaultChat: URI }, chatStorageResource: (session: URI, chat: URI, defaultChat: URI) => string, defaultChat: IDataOnlyDefaultChat, forMove = true): SessionState {
 		summary = withAgentSessionGitHubReferences(summary);
 		const existing = this._sessionStates.get(summary.resource);
 		if (existing) {
 			this._logService.warn(`[AgentHostStateManager] Session already exists (data-only restore): ${summary.resource}`);
 			return existing.state;
 		}
-		this._dataOnlySessions.add(summary.resource);
+		if (forMove) {
+			this._dataOnlySessions.add(summary.resource);
+		}
 		const restoredState = this._registerRestoredSession(summary, chatStorageResource, (key, chat, storageResource) => {
 			const chatSummary = this._defaultChatSummary(chat, summary, defaultChat.title, defaultChat.modifiedAt, defaultChat.workingDirectories, defaultChat.isRead);
 			// List the chat in state.chats before firing onDidRegisterChat: its listeners may dispatch session actions, which drop unlisted chats
@@ -1680,7 +1680,7 @@ export class AgentHostStateManager extends Disposable {
 				valid: true,
 			});
 		});
-		this._logService.trace(`[AgentHostStateManager] Restored the data of session ${summary.resource} for a move`);
+		this._logService.trace(`[AgentHostStateManager] Restored session metadata: ${summary.resource} (forMove=${forMove})`);
 		return restoredState;
 	}
 

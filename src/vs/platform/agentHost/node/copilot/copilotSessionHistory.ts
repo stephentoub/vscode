@@ -21,9 +21,14 @@ import { isShellTool } from './copilotToolDisplay.js';
  */
 const unusedHistoryEventTypes: ReadonlySet<string> = new Set(['system.message', 'hook.start', 'hook.end', 'permission.requested', 'permission.completed']);
 
-/** Reads a complete backward-paged snapshot from either the live or persisted SDK event log. */
-export async function readCopilotSessionEvents(readPage: (cursor: string | undefined) => ReturnType<CopilotClient['rpc']['sessions']['readPersistedEvents']>, token: CancellationToken): Promise<SessionEvent[]> {
-	const pages: SessionEvent[][] = [];
+/** Reads one page of the live or persisted SDK event log, continuing from the cursor of the previous page. */
+type CopilotSessionEventPageReader = (cursor: string | undefined) => ReturnType<CopilotClient['rpc']['sessions']['readPersistedEvents']>;
+
+/**
+ * Pages through the live or persisted SDK event log, validating every cursor, until the log is exhausted or
+ * {@link onPage} returns `false`. Each page is handed over as it arrives, so callers retain only what they use.
+ */
+export async function readCopilotSessionEventPages(readPage: CopilotSessionEventPageReader, token: CancellationToken, onPage: (events: readonly SessionEvent[]) => boolean | void): Promise<void> {
 	const seenCursors = new Set<string>();
 	let cursor: string | undefined;
 	while (true) {
@@ -40,22 +45,45 @@ export async function readCopilotSessionEvents(readPage: (cursor: string | undef
 		if (page.hasMore && (!page.cursor || seenCursors.has(page.cursor))) {
 			throw new Error(localize('copilot.invalidHistoryCursor', "The Copilot runtime returned an invalid history cursor. Reopen the session to try again."));
 		}
-		pages.push(page.events.filter(event => !unusedHistoryEventTypes.has(event.type)).map(event => {
-			if (event.type !== 'assistant.message') {
-				return event;
-			}
-			const data = { ...event.data };
-			delete data.encryptedContent;
-			delete data.reasoningOpaque;
-			delete data.reasoningBlocks;
-			return { ...event, data };
-		}));
-		if (!page.hasMore) {
-			break;
+		if (onPage(page.events) === false || !page.hasMore) {
+			return;
 		}
 		seenCursors.add(page.cursor);
 		cursor = page.cursor;
 	}
+}
+
+/** Pages through the SDK event log until an event matches {@link predicate}, without reading the pages after it. */
+export async function findCopilotSessionEvent(readPage: CopilotSessionEventPageReader, token: CancellationToken, predicate: (event: SessionEvent) => boolean): Promise<SessionEvent | undefined> {
+	let found: SessionEvent | undefined;
+	await readCopilotSessionEventPages(readPage, token, events => {
+		found = events.find(predicate);
+		return !found;
+	});
+	return found;
+}
+
+/** Drops the events history reconstruction never reads, and the opaque reasoning state of assistant messages. */
+function sanitizeCopilotHistoryPage(events: readonly SessionEvent[]): SessionEvent[] {
+	return events.filter(event => !unusedHistoryEventTypes.has(event.type)).map(event => {
+		if (event.type !== 'assistant.message') {
+			return event;
+		}
+		const data = { ...event.data };
+		delete data.encryptedContent;
+		delete data.reasoningOpaque;
+		delete data.reasoningBlocks;
+		return { ...event, data };
+	});
+}
+
+/** Reads backward pages, stopping early when the caller has found its requested event. */
+export async function readCopilotSessionEvents(readPage: CopilotSessionEventPageReader, token: CancellationToken, stopAfterPage?: (events: readonly SessionEvent[]) => boolean): Promise<SessionEvent[]> {
+	const pages: SessionEvent[][] = [];
+	await readCopilotSessionEventPages(readPage, token, events => {
+		pages.push(sanitizeCopilotHistoryPage(events));
+		return !stopAfterPage?.(events);
+	});
 	return pages.reverse().flat();
 }
 

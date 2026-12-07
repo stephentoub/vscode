@@ -5,7 +5,7 @@
 
 import type { IOtlpLogRecord, OtlpLogLevelName } from '../../common/otlp/otlpLogEmitter.js';
 import { IAgentHostSessionStateStore, SessionStateMirrorFlush } from '../../common/agentHostSessionStateStore.js';
-import { CopilotClient, RuntimeConnection, type CopilotClientOptions, type CopilotSession, type ExtensionLaunchProviderResolveRequest, type GitHubTelemetryNotification, type NetworkAuthenticateBasicRequest, type NetworkAuthenticateBasicResult, type NetworkConfig, type SessionMetadata, type SessionMode as CopilotSdkMode } from '@microsoft/copilot-sdk';
+import { CopilotClient, RuntimeConnection, type CopilotClientOptions, type CopilotSession, type ExtensionLaunchProviderResolveRequest, type GitHubTelemetryNotification, type NetworkAuthenticateBasicRequest, type NetworkAuthenticateBasicResult, type NetworkConfig, type SessionEvent, type SessionMetadata, type SessionMode as CopilotSdkMode } from '@microsoft/copilot-sdk';
 import { constants as fsConstants } from 'fs';
 import * as fs from 'fs/promises';
 import * as os from 'os';
@@ -142,9 +142,9 @@ import { CopilotAgentSession, CopilotProjectExtensionRevocationError, createCanv
 import { CopilotSandboxCertificate } from './copilotSandboxCertificate.js';
 import { readCopilotSessionMetadataEvents, toCopilotSessionMetadataEvent } from './copilotSessionMetadataEvents.js';
 import { deferCopilotSdkExecution, getDeferredCopilotSdkExecution } from './copilotSessionExecutionMarker.js';
-import { readCopilotSessionEvents, restoreStoredShellOutputs } from './copilotSessionHistory.js';
+import { findCopilotSessionEvent, readCopilotSessionEvents, restoreStoredShellOutputs } from './copilotSessionHistory.js';
 import { CopilotSessionSync } from './copilotSessionSync.js';
-import { mapSessionEvents } from './mapSessionEvents.js';
+import { getCopilotPromptText, isCopilotRootPrompt, mapSessionEvents } from './mapSessionEvents.js';
 import { subagentChatUri } from '../../common/agentHostChatMinting.js';
 import { addCopilotSandboxPath, createCopilotCliEnvironment, setLocalModelRequestHandlerEnvironment } from './copilotCliEnvironment.js';
 import { COMPUTER_USE_PLUGIN_NAME, COMPUTER_USE_PLUGIN_RELEASE, COMPUTER_USE_PLUGIN_TARGET, ComputerUsePluginInstallError, CopilotComputerUsePlugin, getComputerUseHelperAppPath, readMacAppIcon } from './copilotComputerUsePlugin.js';
@@ -155,6 +155,7 @@ import { ILocalModelSetupService } from './localModelBridge/localModelSetupServi
 import { readLocalModelRootConfig, selectLocalModelProvider, type ILocalModelProvider, type ILocalModelSessionConfigContribution } from './localModelBridge/localModelProvider.js';
 import { COPILOT_MODEL_SOURCE_FORMATS, describeCopilotModelSource, getCopilotModelSourceModels, type ICopilotModelSourceModel } from './copilotModelSources.js';
 import { CopilotCompletionSessions } from './copilotCompletionSessions.js';
+import { readCopilotCompletionReferences } from './copilotCompletionReferenceHistory.js';
 import { getLocalModelThinkingLevels, type LocalModelThinkingSupport } from './localModelBridge/localModelThinking.js';
 import { ICopilotSessionContext, projectFromCopilotContext } from './copilotGitProject.js';
 import { findRelocatedAgentName, parsedPluginsEqual, toChildCustomizations } from './copilotPluginConverters.js';
@@ -820,9 +821,18 @@ class CopilotSessionLifetime {
 	private readonly _sessionSequencer = new Sequencer();
 	private readonly _chatSequencer = new SequencerByKey<string>();
 	private readonly _queuedWork = new Set<Promise<void>>();
+	private _closing = new CancellationTokenSource();
 
 	get isPermanentlyClosed(): boolean {
 		return this._isPermanentlyClosed;
+	}
+
+	/**
+	 * Cancelled once the lifetime starts disposing or closes, so that long reads holding a lease stop at their next
+	 * page instead of holding up teardown. A dispose that fails and reopens the lifetime renews it.
+	 */
+	get closingToken(): CancellationToken {
+		return this._closing.token;
 	}
 
 	queueSession<T>(task: () => Promise<T>): Promise<T> {
@@ -922,6 +932,7 @@ class CopilotSessionLifetime {
 		}
 
 		this._isDisposing = true;
+		this._closing.cancel();
 		this._reopened?.complete();
 		this._reopened = undefined;
 		const previous = this._exclusiveTail;
@@ -931,9 +942,12 @@ class CopilotSessionLifetime {
 				await this._waitForLeases();
 				await task();
 				this._isPermanentlyClosed = true;
+				this._closing.dispose();
 			} catch (error) {
 				if (!this._isPermanentlyClosed) {
 					this._isDisposing = false;
+					this._closing.dispose();
+					this._closing = new CancellationTokenSource();
 					this._reopened?.complete();
 					this._reopened = undefined;
 				}
@@ -953,11 +967,13 @@ class CopilotSessionLifetime {
 
 	async close(): Promise<void> {
 		this._isPermanentlyClosed = true;
+		this._closing.cancel();
 		this._reopened?.complete();
 		this._reopened = undefined;
 		await this._waitForQueuedWork();
 		await this._exclusiveTail;
 		await this._waitForLeases();
+		this._closing.dispose();
 	}
 
 	private _track<T>(work: Promise<T>): Promise<T> {
@@ -1064,6 +1080,8 @@ export function resolveCopilotOtlpMetricsEndpoint(endpoint: string, protocol: 'h
 
 const COPILOT_EXTERNAL_SESSION_CLIENT_NAMES = new Set(['github/cli', 'github/autopilot']);
 const COPILOT_EXTERNAL_SESSION_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+/** Events per page when looking for a chat's first prompt, which is normally among the first few events of its journal. */
+const FIRST_PROMPT_PAGE_SIZE = 50;
 /** How many SDK sessions are classified before the batch is published to clients. */
 const COPILOT_DISCOVERY_BATCH_SIZE = 250;
 
@@ -7535,6 +7553,7 @@ export class CopilotAgent extends Disposable implements IAgent {
 			return this._changeAgent(chatUri, agent, context);
 		},
 		getMessages: (chat: URI, context: URI | IAgentChatContext): Promise<readonly Turn[]> => this._getChatMessages(chat, context),
+		getFirstUserPrompt: (chat: URI, context: URI | IAgentChatContext): Promise<string | undefined> => this._getFirstUserPrompt(chat, context),
 	};
 
 	getTurnDiagnosticSnapshot(chat: URI, turnId: string): IAgentTurnDiagnosticSnapshot {
@@ -9587,7 +9606,7 @@ export class CopilotAgent extends Disposable implements IAgent {
 			cause: refreshReason,
 			firstTurn: !entry.hasCompletedTurn,
 			phase: isIdleRefreshOperation(operation) ? 'idle' : 'turnPrepare',
-		}, entry.completedTurnHistory);
+		}, () => entry.completedTurnHistory);
 		const canvasHandoff = entry.takeCanvasProjection() ?? this._canvasHandoffs.get(entry.chatChannelUri);
 		if (canvasHandoff) {
 			this._canvasHandoffs.set(entry.chatChannelUri, canvasHandoff);
@@ -10292,6 +10311,55 @@ export class CopilotAgent extends Disposable implements IAgent {
 		return entry.getMessages();
 	}
 
+	/**
+	 * Reads the text of a cold chat's first prompt from the start of its journal, without resuming the chat or
+	 * reconstructing its transcript. Unusual prefixes fall back to isolated persisted reconstruction; live and
+	 * subagent chats use {@link _getChatMessages}.
+	 */
+	private async _getFirstUserPrompt(chat: URI, sessionOrContext: URI | IAgentChatContext): Promise<string | undefined> {
+		if (this._isShuttingDown) {
+			return undefined;
+		}
+		const firstTurnText = async () => (await this._getChatMessages(chat, sessionOrContext))[0]?.message.text;
+		if (resolveSubagentChatParent(sessionOrContext)) {
+			return firstTurnText();
+		}
+		const context = this._resolveChatContext(chat, sessionOrContext);
+		const sdkSessionId = context.sdkSessionId;
+		if (context.target || !sdkSessionId || this._provisionalSessions.get(context.provisionalKey)?.sdkSessionId === sdkSessionId) {
+			return firstTurnText();
+		}
+		const lifetime = this._getOrCreateSessionLifetime(context.lifetimeId);
+		const lease = await lifetime?.acquire();
+		if (!lifetime || !lease) {
+			return undefined;
+		}
+		try {
+			const prompt = await this._withChatStorageClient(context.chatKey, client => findCopilotSessionEvent(cursor =>
+				client.rpc.sessions.readPersistedEvents({ sessionId: sdkSessionId, cursor, max: FIRST_PROMPT_PAGE_SIZE, direction: 'forward' }), lifetime.closingToken,
+				event => isCopilotRootPrompt(event) || event.type === 'assistant.message' || event.type === 'system.notification' || event.type === 'skill.invoked'), true);
+			if (!prompt) {
+				return undefined;
+			}
+			if (isCopilotRootPrompt(prompt)) {
+				const reference = await this._sessionDataService.tryOpenDatabase(context.resource);
+				try {
+					return getCopilotPromptText(prompt, (await readCopilotCompletionReferences(reference?.object)).get(prompt.id));
+				} finally {
+					reference?.dispose();
+				}
+			}
+		} catch (error) {
+			if (isCancellationError(error) || this._isShuttingDown || lifetime.closingToken.isCancellationRequested) {
+				return undefined;
+			}
+			this._logService.info(`[Copilot:${context.ownerSessionId}] Could not read the first prompt from the persisted journal; reconstructing the chat instead: ${getErrorMessage(error)}`);
+		} finally {
+			lease.dispose();
+		}
+		return (await this._readPersistedChatHistory(context, sdkSessionId)).turns[0]?.message.text;
+	}
+
 	/** Reads an isolated chat's journal without acquiring execution credentials or starting its extensions. */
 	private _readPersistedChatHistory(context: IResolvedCopilotChatContext, sdkSessionId: string): Promise<Awaited<ReturnType<typeof mapSessionEvents>>> {
 		const identity = JSON.stringify([sdkSessionId, context.ownerSession.toString(), context.resource.toString(), context.ownerRef.getSubagentChatUriFormat()]);
@@ -10312,13 +10380,13 @@ export class CopilotAgent extends Disposable implements IAgent {
 	private async _doReadPersistedChatHistory(context: IResolvedCopilotChatContext, sdkSessionId: string): Promise<Awaited<ReturnType<typeof mapSessionEvents>>> {
 		const lifetime = this._getOrCreateSessionLifetime(context.lifetimeId);
 		const lease = await lifetime?.acquire();
-		if (!lease) {
+		if (!lifetime || !lease) {
 			throw new CancellationError();
 		}
 		try {
 			const [events, metadata] = await Promise.all([
 				this._withChatStorageClient(context.chatKey, client => readCopilotSessionEvents(cursor =>
-					client.rpc.sessions.readPersistedEvents({ sessionId: sdkSessionId, cursor, max: 1000, direction: 'backward' }), CancellationToken.None), true).catch(async error => {
+					client.rpc.sessions.readPersistedEvents({ sessionId: sdkSessionId, cursor, max: 1000, direction: 'backward' }), lifetime.closingToken), true).catch(async error => {
 						if (!isCopilotJournalCorruptionError(error)) {
 							throw error;
 						}
@@ -10333,7 +10401,7 @@ export class CopilotAgent extends Disposable implements IAgent {
 					}),
 				this._readSessionMetadata({ storage: context.resource, owner: context.ownerSession }, context.workspaceless),
 			]);
-			if (this._isShuttingDown) {
+			if (this._isShuttingDown || lifetime.closingToken.isCancellationRequested) {
 				throw new CancellationError();
 			}
 			const reference = this._sessionDataService.openDatabase(context.resource);
@@ -10756,13 +10824,11 @@ export class CopilotAgent extends Disposable implements IAgent {
 	 */
 	private async _forkSdkChat(client: CopilotClient, sourceEntry: CopilotAgentSession, turnId: string, targetDbDir: URI, timing?: CopilotForkTiming): Promise<{ sessionId: string; inheritedTurnId: string | undefined }> {
 		timing?.startStage('sourceHistory');
-		const sourceTurns = await sourceEntry.getMessages();
-		const sourceTurnIndex = sourceTurns.findIndex(turn => turn.id === turnId);
-		if (sourceTurnIndex === -1) {
-			this._logService.warn(`[Copilot] fork: turn ${turnId} not found in source session ${sourceEntry.sessionId}; inheriting all ${sourceTurns.length} turns`);
+		const inheritedTurnId = await sourceEntry.getForkTurnId(turnId);
+		const sourceTurnFound = inheritedTurnId === turnId;
+		if (!sourceTurnFound) {
+			this._logService.warn(`[Copilot] fork: turn ${turnId} not found in source session ${sourceEntry.sessionId}; inheriting all turns`);
 		}
-		const inheritedTurnIndex = sourceTurnIndex === -1 ? sourceTurns.length - 1 : sourceTurnIndex;
-		const inheritedTurnId = sourceTurns[inheritedTurnIndex]?.id;
 		// toEventId is exclusive; omitting it includes all events.
 		let toEventId: string | undefined;
 		try {
@@ -10773,7 +10839,7 @@ export class CopilotAgent extends Disposable implements IAgent {
 		}
 		timing?.startStage('sdkFork');
 		if (timing) {
-			this._logService.info(`[CopilotFork] SDK fork request: attemptId=${timing.attemptId}, sourceSdkSessionId=${sourceEntry.sessionId}, sourceTurnCount=${sourceTurns.length}, sourceTurnFound=${sourceTurnIndex !== -1}, hasBoundary=${toEventId !== undefined}`);
+			this._logService.info(`[CopilotFork] SDK fork request: attemptId=${timing.attemptId}, sourceSdkSessionId=${sourceEntry.sessionId}, sourceTurnFound=${sourceTurnFound}, hasBoundary=${toEventId !== undefined}`);
 		}
 		const forkResult = await this._copilotChatDiscovery.trackSessionCreation(() => client.rpc.sessions.fork({
 			sessionId: sourceEntry.sessionId,

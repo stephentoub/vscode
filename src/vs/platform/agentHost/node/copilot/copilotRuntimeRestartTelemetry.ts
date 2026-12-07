@@ -34,10 +34,17 @@ type CopilotRuntimeRestartClassification = IAgentHostEventClassification & {
 	sdkSessionId: { classification: 'SystemMetaData'; purpose: 'PerformanceAndHealth'; comment: 'The Copilot SDK session identifier.' };
 };
 
-export async function reportCopilotRuntimeRestart(telemetryService: ITelemetryService, event: CopilotRuntimeRestartEvent, completedTurnHistory?: Promise<boolean>): Promise<void> {
+/**
+ * Reports a runtime restart. `completedTurnHistory` is consulted only when no completed turn was
+ * observed live, so restarts of chats with known completed turns don't read persisted history.
+ */
+export async function reportCopilotRuntimeRestart(telemetryService: ITelemetryService, event: CopilotRuntimeRestartEvent, completedTurnHistory?: () => Promise<boolean> | undefined): Promise<void> {
 	if (event.firstTurn && completedTurnHistory) {
 		try {
-			event = { ...event, firstTurn: !await completedTurnHistory };
+			const history = completedTurnHistory();
+			if (history) {
+				event = { ...event, firstTurn: !await history };
+			}
 		} catch {
 			// Retain observed completion state if persisted history is unavailable.
 		}

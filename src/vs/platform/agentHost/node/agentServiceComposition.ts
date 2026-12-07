@@ -97,12 +97,12 @@ export interface IAgentServiceComposition {
  * resolved: the lifecycle calls it long after the composing invocation returned, when a service accessor is invalid.
  */
 export function createSessionLifecycleAccessor(
-	agentService: () => Pick<AgentService, 'listSessionLifecycleCandidates' | 'restoreSession' | 'archiveSession' | 'canAutomaticallyDeleteArchivedSession' | 'disposeSessionIf'>,
+	agentService: () => Pick<AgentService, 'listSessionLifecycleCandidates' | 'restoreSessionMetadata' | 'archiveSession' | 'canAutomaticallyDeleteArchivedSession' | 'disposeSessionIf'>,
 	sessionStateStore: IAgentHostSessionStateStore,
 ): IAgentHostSessionLifecycleAccessor {
 	return {
 		listCandidates: (archiveCutoff, deleteCutoff) => agentService().listSessionLifecycleCandidates(archiveCutoff, deleteCutoff),
-		restoreSession: session => agentService().restoreSession(session),
+		restoreSession: session => agentService().restoreSessionMetadata(session),
 		getAutoArchivedAt: async session => {
 			// A sweep must not import the sessions it visits.
 			const value = (await sessionStateStore.readWithoutImport(session, [AH_META_AUTO_ARCHIVED_AT_DB_KEY])).get(AH_META_AUTO_ARCHIVED_AT_DB_KEY);

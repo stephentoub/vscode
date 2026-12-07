@@ -108,6 +108,39 @@ suite('AgentHostStateManager', () => {
 		});
 	});
 
+	test('metadata restoration publishes the session without resolving its default conversation', async () => {
+		let reads = 0;
+		manager.restoreSessionData(makeSessionSummary(), creationTimeChatStorageResource, {
+			title: 'Default',
+			modifiedAt: new Date(0).toISOString(),
+			workingDirectories: undefined,
+			isRead: true,
+			draft: { text: 'Draft', origin: { kind: MessageKind.User } },
+			config: { values: { own: true } },
+			providerData: undefined,
+			resolver: async () => {
+				reads++;
+				return { turns: [] };
+			},
+		}, false);
+		const before = {
+			reads,
+			moveOnly: manager.isDataOnlySession(sessionUri),
+			sessionVisible: !!manager.getSnapshot(sessionUri),
+			chatVisible: !!manager.getSnapshot(sessionChatUri),
+		};
+		await Promise.all([manager.resolveChatState(sessionChatUri), manager.resolveChatState(sessionChatUri)]);
+		assert.deepStrictEqual({
+			before, reads,
+			chatVisible: !!manager.getSnapshot(sessionChatUri),
+			draft: manager.getChatState(sessionChatUri)?.draft?.text,
+			config: manager.getChatState(sessionChatUri)?.config?.values,
+		}, {
+			before: { reads: 0, moveOnly: false, sessionVisible: true, chatVisible: false },
+			reads: 1, chatVisible: true, draft: 'Draft', config: { own: true },
+		});
+	});
+
 	suite('Copilot head-branch PR publication', () => {
 		const reference = { referenceType: 'pr', repository: 'owner/repo', number: 42, title: '', url: 'https://github.com/owner/repo/pull/42', relations: ['headBranch'] };
 		const summary = () => ({

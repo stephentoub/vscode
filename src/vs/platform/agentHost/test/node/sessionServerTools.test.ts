@@ -3898,6 +3898,25 @@ suite('SessionServerTools', () => {
 			assert.deepStrictEqual({ turns: limited.transcript.map((t: { turn: number }) => t.turn), truncated: limited.truncated }, { turns: [2], truncated: true });
 		});
 
+		test('transcriptLimit skips discarded turns while retaining absolute active-turn numbering', () => {
+			const context: IChatContextSnapshot = {
+				turns: [
+					{ ...snapshot.turns[0], get message(): Turn['message'] { throw new Error('discarded turn was read'); } },
+					snapshot.turns[1],
+				],
+				activeTurn: { message: { text: 'Continue', origin: { kind: MessageKind.User } }, responseParts: [md('Continuing')] },
+				hasMoreHistory: false,
+			};
+			const limited = JSON.parse(serializeSessionContext(URI.parse('copilot:/s1'), undefined, context, 'summary', 2));
+			assert.deepStrictEqual({ transcript: limited.transcript, truncated: limited.truncated }, {
+				transcript: [
+					{ turn: 2, state: 'complete', user: 'now finish it', assistant: 'Here is the result.' },
+					{ turn: 3, state: 'inProgress', user: 'Continue', assistant: 'Continuing' },
+				],
+				truncated: true,
+			});
+		});
+
 		test('pages complete replies with identical introductions and different conclusions', async () => {
 			const prefix = 'Shared introduction. '.repeat(1000);
 			const answers = [`${prefix}First conclusion.`, `${prefix}Different conclusion.`];

@@ -67,7 +67,7 @@ import { toSlashCommandResourceMeta } from '../../common/meta/agentSlashCommandO
 import { mintedTestChatOwner } from '../common/mintedChatUri.js';
 import { createUnmanagedCopilotSettings, toSessionEvents } from './copilotTestEvents.js';
 import { computerUsePermissionSchema, TestComputerUseConfiguration } from './copilotComputerUseTestUtils.js';
-import { fusionMainPassTestData, fusionTestData } from './copilotFusionTestEvents.js';
+import { fusionMainPassTestData, fusionTestData, fusionTestEvent } from './copilotFusionTestEvents.js';
 import { IDiffComputeService } from '../../common/diffComputeService.js';
 import { ISessionDataService, type ISessionDatabase } from '../../common/sessionDataService.js';
 import { buildNonPtyShellTerminalUri } from '../../common/nonPtyShellTerminalUri.js';
@@ -740,12 +740,20 @@ class MockCopilotSession {
 			read: async (params: Parameters<CopilotSession['rpc']['eventLog']['read']>[0]): Promise<Awaited<ReturnType<CopilotSession['rpc']['eventLog']['read']>>> => {
 				this.eventLogReadRequests.push(params);
 				await this.eventLogReadGate;
-				const messages = params.agentScope === 'primary' ? this.messages.filter(event => {
+				const messages = params.agentIds ? this.messages.filter(event => {
+					const data: typeof event.data & { readonly agentId?: unknown; readonly parentToolCallId?: unknown } = event.data;
+					return [event.agentId, data.agentId, data.parentToolCallId].some(id => typeof id === 'string' && params.agentIds!.includes(id));
+				}) : params.agentScope === 'primary' ? this.messages.filter(event => {
 					const data: typeof event.data & { readonly parentToolCallId?: unknown } = event.data;
 					const parentToolCallId = data.parentToolCallId;
 					return event.type.startsWith('subagent.') || (!event.agentId && parentToolCallId === undefined);
 				}) : this.messages;
 				const filteredMessages = params.types && params.types !== '*' ? messages.filter(event => params.types!.includes(event.type)) : messages;
+				if (params.direction === 'forward') {
+					const start = params.cursor === undefined ? 0 : Number(params.cursor);
+					const end = Math.min(filteredMessages.length, start + (params.max ?? 200));
+					return { events: filteredMessages.slice(start, end), cursor: String(end), hasMore: end < filteredMessages.length, cursorStatus: 'ok' };
+				}
 				const end = params.cursor === undefined ? filteredMessages.length : Number(params.cursor);
 				const start = Math.max(0, end - (params.max ?? 200));
 				return { events: filteredMessages.slice(start, end), cursor: String(start), hasMore: start > 0, cursorStatus: 'ok' };
@@ -2333,6 +2341,8 @@ suite('CopilotAgentSession', () => {
 			});
 			nextResponse();
 			await rig.session.getMessages();
+			// Let resume's background prefix reads settle before tests count their own reads.
+			await timeout(0);
 			rig.mockSession.eventLogReadRequests.length = 0;
 			return { ...rig, nextResponse, invoke: (input: Parameters<ICopilotSessionRuntime['handlePreToolUse']>[0] = hook) => capturedRuntime.current!.handlePreToolUse(input) };
 		}
@@ -2531,6 +2541,50 @@ suite('CopilotAgentSession', () => {
 			}, { results: [undefined, undefined, undefined], historyReads: 0, metadataReads: 0 });
 		});
 
+		for (const { name, prompts, decision, cursors } of [
+			{ name: 'continues past synthetic and subagent prompts', prompts: [
+				...Array.from({ length: 9 }, (_, index) => ({ type: 'user.message' as const, id: `synthetic-${index}`, data: { content: 'Continue', source: 'system' } })),
+				{ type: 'user.message' as const, id: 'child', agentId: 'child', data: { content: 'Find code' } },
+				{ type: 'user.message' as const, id: 'user-0', data: { content: 'Question 0' } },
+				{ type: 'user.message' as const, id: 'user-1', data: { content: 'Question 1' } },
+			], decision: 'deny', cursors: [undefined, '1'] },
+			{ name: 'stops at the third root prompt', prompts: Array.from({ length: 25 }, (_, index) => ({
+				type: 'user.message' as const, id: `user-${index}`, data: { content: `Question ${index}` },
+			})), decision: undefined, cursors: [undefined] },
+		]) {
+			test(`decides resumed eligibility from recent root prompts only on a candidate grep (${name})`, async () => {
+				const capturedRuntime: { current?: ICopilotSessionRuntime } = {};
+				const rig = await createAgentSession(disposables, {
+					resume: true,
+					captureRuntime: capturedRuntime,
+					rootValues: { [CopilotCliConfigKey.SearchSubagent]: true, [CopilotCliConfigKey.SearchSubagentGrepNudge]: true },
+					configureMockSession: mock => {
+						mock.currentToolMetadata = [searchTool];
+						mock.messages = toSessionEvents([
+							...prompts,
+							{ type: 'assistant.message', id: 'answer', data: { messageId: 'answer', content: 'Answer' } },
+						]);
+					},
+				});
+				await timeout(0);
+				const readsBeforeGrep = rig.mockSession.eventLogReadRequests.filter(request => request.types?.includes('user.message')).length;
+				rig.session.resetTurnState('nudge-turn');
+				const result = await capturedRuntime.current!.handlePreToolUse(hook);
+				assert.deepStrictEqual({
+					decision: result?.permissionDecision,
+					readsBeforeGrep,
+					promptReads: rig.mockSession.eventLogReadRequests.filter(request => request.types?.includes('user.message'))
+						.map(({ cursor, max, agentScope, types }) => ({ cursor, max, agentScope, types })),
+					untypedReads: rig.mockSession.eventLogReadRequests.filter(request => !request.types).length,
+				}, {
+					decision,
+					readsBeforeGrep: 0,
+					promptReads: cursors.map(cursor => ({ cursor, max: 10, agentScope: 'primary', types: ['user.message'] })),
+					untypedReads: 0,
+				});
+			});
+		}
+
 		test('rebuilds eligibility after successful truncation but not a failed truncation', async () => {
 			const rig = await setupNudge(true, 3);
 			await rig.invoke();
@@ -2610,6 +2664,38 @@ suite('CopilotAgentSession', () => {
 				result, repeated, elapsed, late, nextMessage: (await rig.invoke())?.permissionDecision,
 			}, { result: undefined, repeated: undefined, elapsed: 500, late: undefined, nextMessage: 'deny' });
 		}));
+
+		for (const enabled of [false, true]) {
+			test(`bounds resumed eligibility reads to the advisory budget and ignores late pages (${enabled})`, () => runWithFakedTimers({}, async () => {
+				const capturedRuntime: { current?: ICopilotSessionRuntime } = {};
+				const { session, mockSession } = await createAgentSession(disposables, {
+					resume: true, captureRuntime: capturedRuntime,
+					rootValues: { [CopilotCliConfigKey.SearchSubagent]: true, [CopilotCliConfigKey.SearchSubagentGrepNudge]: enabled },
+				});
+				await timeout(0);
+				const gate = new DeferredPromise<void>();
+				let reads = 0;
+				mockSession.rpc.eventLog.read = async () => {
+					reads++;
+					await gate.p;
+					return { events: toSessionEvents([{ type: 'user.message', id: 'prompt', data: { content: 'Question' } }]), hasMore: true, cursor: 'older', cursorStatus: 'ok' };
+				};
+				session.resetTurnState('nudge-turn');
+				try {
+					const start = Date.now();
+					const result = await capturedRuntime.current!.handlePreToolUse(hook);
+					const elapsed = Date.now() - start;
+					const repeated = await capturedRuntime.current!.handlePreToolUse(hook);
+					gate.complete();
+					await timeout(0);
+					assert.deepStrictEqual({ result, elapsed, repeated, reads, metadata: mockSession.currentToolMetadataReads }, {
+						result: undefined, elapsed: 500, repeated: undefined, reads: 1, metadata: 0,
+					});
+				} finally {
+					gate.complete();
+				}
+			}));
+		}
 
 		test('cancels a stalled metadata RPC when the session is disposed', async () => {
 			const rig = await setupNudge();
@@ -8119,14 +8205,16 @@ suite('CopilotAgentSession', () => {
 		}]);
 	});
 
-	test('memoizes primary and child history separately and invalidates both on log changes', async () => {
+	test('shares child history separately from primary history and invalidates both on log changes', async () => {
 		const { session, mockSession } = await createAgentSession(disposables);
+		const reads = () => mockSession.eventLogReadRequests.map(request => request.types ? `${request.agentScope}:${[request.types].flat().join(',')}` : request.agentScope);
 
 		await session.getMessages();
 		await session.getSubagentMessages('tc-x');
 		await session.getSubagentMessages('tc-y');
+		await session.getSubagentMessages('tc-x');
 		await session.getMessages();
-		const firstWave = mockSession.eventLogReadRequests.map(request => request.agentScope);
+		const firstWave = reads();
 
 		mockSession.fire('assistant.turn_end', { turnId: 'sdk-0' } as SessionEventPayload<'assistant.turn_end'>['data']);
 		await session.getMessages();
@@ -8140,11 +8228,39 @@ suite('CopilotAgentSession', () => {
 		await session.getMessages();
 		assert.deepStrictEqual({
 			firstWave,
-			allReads: mockSession.eventLogReadRequests.map(request => request.agentScope),
+			laterReads: reads().slice(firstWave.length),
 		}, {
 			firstWave: ['primary', 'all'],
-			allReads: ['primary', 'all', 'primary', 'all', 'primary'],
+			laterReads: ['primary', 'all', 'primary'],
 		});
+	});
+
+	test('fork bookkeeping stops at a known root prompt and reuses pages for other turn identities', async () => {
+		const events = toSessionEvents([
+			{ type: 'assistant.message', id: 'initial-assistant', data: { messageId: 'initial', content: 'Initial reply' } },
+			{ type: 'user.message', id: 'older', data: { content: 'Older question' } },
+			{ type: 'assistant.message', data: { messageId: 'older-reply', content: 'Older reply' } },
+			{ type: 'user.message', id: 'recent', data: { content: 'Recent question' } },
+			{ type: 'assistant.message', data: { messageId: 'recent-reply', content: 'Recent reply' } },
+			{ type: 'user.message', id: 'synthetic', data: { content: 'Internal prompt', source: 'system' } },
+		]);
+		for (const [requested, inherited, reads] of [
+			['recent', 'recent', 1], ['older', 'older', 2], ['initial-assistant', 'initial-assistant', 2],
+			['synthetic', 'recent', 2], ['unknown', 'recent', 2],
+		] as const) {
+			const { session, mockSession } = await createAgentSession(disposables);
+			mockSession.rpc.eventLog.read = async params => {
+				mockSession.eventLogReadRequests.push(params);
+				return { events: params.cursor ? events.slice(0, 3) : events.slice(3), cursor: 'older', hasMore: !params.cursor, cursorStatus: 'ok' };
+			};
+			assert.deepStrictEqual({
+				inherited: await session.getForkTurnId(requested),
+				reads: mockSession.eventLogReadRequests.map(({ cursor, agentScope, types }) => ({ cursor, agentScope, types })),
+			}, {
+				inherited,
+				reads: [undefined, 'older'].slice(0, reads).map(cursor => ({ cursor, agentScope: 'primary', types: undefined })),
+			});
+		}
 	});
 
 	for (const outputTruncated of [false, true]) {
@@ -8242,7 +8358,7 @@ suite('CopilotAgentSession', () => {
 						{ type: 'tool.execution_start', data: { toolCallId, toolName: 'bash', arguments: { command: 'echo' } } },
 						{ type: 'tool.execution_complete', data: { toolCallId, success: true, result: { content: 'inline output' } } },
 					]),
-					{ type: 'tool.execution_start', data: { toolCallId: 'task', toolName: 'task', arguments: { description: 'Explore', agent_type: 'explore' } } },
+					{ type: 'tool.execution_start', data: { toolCallId: 'task', toolName: 'task', arguments: { description: 'Explore', agent_type: 'explore', mode: 'background' } } },
 					{ type: 'subagent.started', agentId: 'child', data: { toolCallId: 'task', agentName: 'explore', agentDisplayName: 'Explorer', agentDescription: 'Explore' } },
 					{ type: 'tool.execution_start', agentId: 'child', data: { toolCallId: 'child-saved', toolName: 'bash', arguments: { command: 'test' } } },
 					{ type: 'tool.execution_complete', agentId: 'child', data: { toolCallId: 'child-saved', success: true, result: { content: 'Saved output was temporary' } } },
@@ -8268,7 +8384,7 @@ suite('CopilotAgentSession', () => {
 		}, {
 			parent: [buildNonPtyShellTerminalUri(session.resourceUri, session.ownerSessionUri, session.chatChannelUri, 'parent-saved')],
 			child: [buildNonPtyShellTerminalUri(session.resourceUri, session.ownerSessionUri, childChat, 'child-saved')],
-			batchedLookupSizes: [unsaved.length + 1, unsaved.length + 2],
+			batchedLookupSizes: [unsaved.length + 1, 1],
 			childLookedUp: true,
 			singleLookups: 0,
 		});
@@ -8519,7 +8635,7 @@ suite('CopilotAgentSession', () => {
 			const markdown = (turns: readonly Turn[]) => turns.flatMap(turn => turn.responseParts)
 				.flatMap(part => part.kind === ResponsePartKind.Markdown ? [part.content] : []);
 			assert.deepStrictEqual({
-				scopes: mockSession.eventLogReadRequests.map(request => request.agentScope),
+				reads: mockSession.eventLogReadRequests.map(request => request.types ? `${request.agentScope}:${[request.types].flat().join(',')}` : request.agentScope).sort(),
 				sends: mockSession.sendRequests,
 				parent: markdown(parent),
 				child: markdown(childTurns),
@@ -8527,7 +8643,7 @@ suite('CopilotAgentSession', () => {
 				nested: markdown(nestedTurns),
 				legacy: markdown(legacyTurns),
 			}, {
-				scopes: ['primary', 'all'],
+				reads: ['all', 'primary'],
 				sends: [{ prompt: 'Continue the parent', attachments: undefined }],
 				parent: ['Parent result'],
 				child: ['First child result', 'Child follow-up'],
@@ -8540,6 +8656,133 @@ suite('CopilotAgentSession', () => {
 		}
 	});
 
+	test('shares one archived-history scan across sibling and nested subagents', async () => {
+		const { session, mockSession } = await createAgentSession(disposables);
+		const task = (toolCallId: string, description: string, agentId?: string) => ({ type: 'tool.execution_start', agentId, data: { toolCallId, toolName: 'task', arguments: { description, agent_type: 'explore', mode: 'background' } } });
+		const started = (agentId: string, toolCallId: string) => ({ type: 'subagent.started', agentId, data: { toolCallId, agentName: 'explore', agentDisplayName: 'Explore', agentDescription: '' } });
+		const reply = (agentId: string, content: string) => ({ type: 'assistant.message', agentId, data: { messageId: `${agentId}-${content}`, content } });
+		mockSession.messages = toSessionEvents([
+			{ type: 'user.message', data: { content: 'Delegate' } },
+			task('task-a', 'Research A'),
+			task('task-b', 'Research B'),
+			task('task-unused', 'Unopened sibling'),
+			started('agent-a', 'task-a'),
+			started('agent-b', 'task-b'),
+			started('agent-unused', 'task-unused'),
+			{ type: 'session.binary_asset', data: { type: 'image', assetId: 'unused-asset', data: 'unused'.repeat(10000), mimeType: 'image/png', byteLength: 45000 } },
+			...Array.from({ length: 1500 }, (_, i) => reply('agent-unused', `${i}:${'unused payload'.repeat(100)}`)),
+			reply('agent-a', 'A result'),
+			reply('agent-b', 'B result'),
+			// Only the sibling's own events describe the agent it spawns.
+			task('task-c', 'Nested C', 'agent-b'),
+			started('agent-c', 'task-c'),
+			reply('agent-c', 'C result'),
+			{ type: 'tool.execution_complete', agentId: 'agent-b', data: { toolCallId: 'task-c', success: true, result: { content: 'C result' } } },
+			{ type: 'tool.execution_start', agentId: 'agent-a', data: { toolCallId: 'read-c', toolName: 'read_agent', arguments: { agent_id: 'agent-c' } } },
+			{ type: 'tool.execution_complete', agentId: 'agent-a', data: { toolCallId: 'read-c', success: true, result: { content: 'C result' } } },
+			reply('agent-a', 'A follow-up'),
+			reply('agent-b', 'B follow-up'),
+		]);
+		const archivedBytes = mockSession.messages.slice(0, -10).map(event => Buffer.byteLength(JSON.stringify(event)));
+		let scannedArchiveBytes = 0;
+		mockSession.rpc.eventLog.read = async request => {
+			mockSession.eventLogReadRequests.push(request);
+			const events: SessionEvent[] = [];
+			let end = request.cursor === undefined ? mockSession.messages.length : Number(request.cursor);
+			while (end > 0 && events.length < (request.max ?? 200)) {
+				const event = mockSession.messages[--end];
+				// Archived records are read before filtering, including records that will not cross the wire.
+				scannedArchiveBytes += archivedBytes[end] ?? 0;
+				if (request.types && request.types !== '*' && !request.types.includes(event.type)) {
+					continue;
+				}
+				if (request.agentIds && !request.agentIds.some(id => event.agentId === id
+					|| (hasKey(event.data, { agentId: true }) && event.data.agentId === id)
+					|| (hasKey(event.data, { parentToolCallId: true }) && event.data.parentToolCallId === id))) {
+					continue;
+				}
+				events.push(event);
+			}
+			return { events: events.reverse(), cursor: String(end), hasMore: end > 0, cursorStatus: 'ok' };
+		};
+		const [a, b] = await Promise.all([session.getSubagentMessages('task-a'), session.getSubagentMessages('task-b')]);
+		const c = await session.getSubagentMessages('task-c');
+		const repeated = await session.getSubagentMessages('task-a');
+		const parts = (turns: readonly Turn[]) => turns.flatMap(turn => turn.responseParts).flatMap(part => part.kind === ResponsePartKind.Markdown ? [part.content] : part.kind === ResponsePartKind.ToolCall ? [part.toolCall.invocationMessage] : []);
+		const chatC = subagentChatUri('shaped', session.ownerSessionUri.toString(), session.chatChannelUri.toString(), 'task-c');
+		assert.deepStrictEqual({
+			reads: mockSession.eventLogReadRequests.map(({ agentScope, types, agentIds, view }) => ({ agentScope, types, agentIds, view })),
+			scannedArchiveBytes,
+			reused: repeated === a,
+			a: parts(a),
+			b: parts(b),
+			c: parts(c),
+		}, {
+			reads: Array.from({ length: 2 }, () => ({ agentScope: 'all', types: undefined, agentIds: undefined, view: undefined })),
+			scannedArchiveBytes: archivedBytes.reduce((sum, bytes) => sum + bytes, 0),
+			reused: true,
+			a: ['A result', { markdown: `Read agent [Nested C](${chatC})` }, 'A follow-up'],
+			b: ['B result', 'Delegating task', 'B follow-up'],
+			c: ['C result'],
+		});
+	});
+
+	for (const referenced of [false, true]) {
+		test(`preserves shared subagent binary results (referenced=${referenced})`, async () => {
+			const { session, mockSession } = await createAgentSession(disposables);
+			const asset = { type: 'image', assetId: 'asset-1', data: 'aW1hZ2U=', mimeType: 'image/png', byteLength: 5 };
+			mockSession.messages = toSessionEvents([
+				{ type: 'tool.execution_start', data: { toolCallId: 'task', toolName: 'task', arguments: { description: 'Inspect image', mode: 'background' } } },
+				{ type: 'subagent.started', agentId: 'child', data: { toolCallId: 'task', agentName: 'explore', agentDisplayName: 'Explore', agentDescription: '' } },
+				{ type: 'session.binary_asset', data: asset },
+				{ type: 'user.message', agentId: 'child', data: { content: 'Inspect image' } },
+				{ type: 'tool.execution_start', agentId: 'child', data: { toolCallId: 'view', toolName: 'view', arguments: { path: '/repo/image.png' } } },
+				{
+					type: 'tool.execution_complete', data: {
+						toolCallId: 'view', parentToolCallId: 'task', success: true,
+						result: {
+							detailedContent: 'UI result', content: 'Model result',
+							binaryResultsForLlm: [referenced
+								? { type: 'image', assetId: asset.assetId, mimeType: asset.mimeType, byteLength: asset.byteLength }
+								: { type: 'image', data: asset.data, mimeType: asset.mimeType }],
+						},
+					},
+				},
+			]);
+			const turns = await session.getSubagentMessages('task');
+			assert.deepStrictEqual({
+				content: turns.flatMap(turn => turn.responseParts.flatMap(part => part.kind === ResponsePartKind.ToolCall && part.toolCall.status === ToolCallStatus.Completed ? part.toolCall.content : [])),
+				scoped: mockSession.eventLogReadRequests.filter(request => request.agentIds).map(request => request.agentIds),
+				fullReads: mockSession.eventLogReadRequests.filter(request => request.agentScope === 'all' && !request.types).length,
+			}, {
+				content: [{ type: ToolResultContentType.Text, text: 'UI result' }, { type: ToolResultContentType.EmbeddedResource, data: asset.data, contentType: asset.mimeType }],
+				scoped: [],
+				fullReads: 1,
+			});
+		});
+	}
+
+	test('reconstructs a Fusion phase chat from shared original history', async () => {
+		const { session, mockSession } = await createAgentSession(disposables);
+		const committed = { fusionId: 'fusion-1', phaseId: 'phase-1', syntheticModel: 'hydrafusion', policy: 'max', pattern: 'cascade', commitId: 'commit-1' };
+		mockSession.messages = [
+			...toSessionEvents([
+				{ type: 'user.message', data: { content: 'Start the app.' } },
+				{ type: 'subagent.started', agentId: 'helper', data: { toolCallId: 'task-helper', agentName: 'explore', agentDisplayName: 'Explore', agentDescription: '' } },
+			]),
+			fusionTestEvent('session.fusion_resolved', fusionTestData.resolved),
+			fusionTestEvent('assistant.fusion_phase_completed', fusionTestData.phaseCompleted),
+			fusionTestEvent('assistant.message', { messageId: 'm1', content: 'Starting the server', toolRequests: [{ toolCallId: 'tc-bash', name: 'bash', arguments: {} }], fusion: committed }),
+			...toSessionEvents([{ type: 'assistant.message', agentId: 'helper', data: { messageId: 'helper-1', content: 'Helper result' } }]),
+			fusionTestEvent('tool.execution_start', { toolCallId: 'tc-bash', toolName: 'bash', arguments: { command: 'ls' }, fusion: committed }),
+			fusionTestEvent('tool.execution_complete', { toolCallId: 'tc-bash', success: true, result: { content: 'a.ts' }, fusion: committed }),
+			fusionTestEvent('assistant.message', { messageId: 'm2', content: 'The app is running', fusion: committed }),
+			fusionTestEvent('session.fusion_completed', fusionTestData.completed),
+		];
+		const turns = await session.getSubagentMessages('fusion:fusion-1:phase-1');
+		assert.deepStrictEqual(turns.flatMap(turn => turn.responseParts.map(part => part.kind === ResponsePartKind.ToolCall ? part.toolCall.toolCallId : part.kind === ResponsePartKind.Markdown ? part.content : part.kind)), ['Starting the server', 'tc-bash']);
+	});
+
 	test('times out stalled history pages and retries the reconstruction', async () => {
 		const { session, mockSession } = await createAgentSession(disposables, { controlPlaneRpcTimeoutMs: 1 });
 		await session.getMessages();
@@ -8550,7 +8793,7 @@ suite('CopilotAgentSession', () => {
 			mockSession.eventLogReadGate = undefined;
 			await session.getMessages();
 			assert.deepStrictEqual(await session.getSubagentMessages('task'), []);
-			assert.deepStrictEqual(mockSession.eventLogReadRequests.map(request => request.agentScope), ['primary', 'all', 'all']);
+			assert.deepStrictEqual(mockSession.eventLogReadRequests.map(request => request.types ? `${request.agentScope}:${[request.types].flat().join(',')}` : request.agentScope), ['primary', 'all', 'all']);
 		} finally {
 			gate.complete();
 		}
@@ -8573,6 +8816,7 @@ suite('CopilotAgentSession', () => {
 			}
 			await assert.rejects(session.getMessages(), isCancellationError);
 			await assert.rejects(session.getSubagentMessages('task'), isCancellationError);
+			// One child read and one parent read; nothing after disposal.
 			assert.strictEqual(mockSession.eventLogReadRequests.length, 2);
 		});
 	}
@@ -8601,12 +8845,68 @@ suite('CopilotAgentSession', () => {
 		});
 	});
 
-	test('shares the resume warm-up reconstruction with the first history read', async () => {
+	test('resumes without restoring history and shares one reconstruction across history reads', async () => {
 		const { session, mockSession } = await createAgentSession(disposables, { resume: true });
+		await timeout(0);
+		const resumeReads = mockSession.eventLogReadRequests.map(request => ({ scope: request.agentScope, types: request.types }));
 		await session.getMessages();
 		await session.getMessages();
 
-		assert.deepStrictEqual(mockSession.eventLogReadRequests.map(request => request.agentScope), ['primary']);
+		assert.deepStrictEqual({
+			resumeReads,
+			historyReads: mockSession.eventLogReadRequests.slice(resumeReads.length).map(request => ({ scope: request.agentScope, types: request.types })),
+		}, {
+			resumeReads: [
+				{ scope: 'primary', types: ['subagent.started', 'subagent.completed', 'subagent.failed', 'system.notification', 'tool.execution_start', 'assistant.message'] },
+			],
+			historyReads: [{ scope: 'primary', types: undefined }],
+		});
+	});
+
+	test('lets shared child history supersede resumed name paging', async () => {
+		const namesStarted = new DeferredPromise<void>();
+		const releaseNames = new DeferredPromise<void>();
+		const { session, mockSession, signals } = await createAgentSession(disposables, {
+			resume: true,
+			configureMockSession: mock => {
+				mock.messages = toSessionEvents([
+					{ type: 'assistant.message', data: { messageId: 'delegation', content: '', toolRequests: [{ toolCallId: 'task', name: 'task', arguments: { description: 'Canonical task' } }] } },
+					{ type: 'subagent.started', agentId: 'child', data: { toolCallId: 'task', agentName: 'explore', agentDisplayName: 'Fallback name', agentDescription: '' } },
+					{ type: 'assistant.message', agentId: 'child', data: { messageId: 'answer', content: 'Result' } },
+				]);
+				const read = mock.rpc.eventLog.read;
+				mock.rpc.eventLog.read = async request => {
+					if (request.types) {
+						mock.eventLogReadRequests.push(request);
+						namesStarted.complete();
+						await releaseNames.p;
+						return { events: [mock.messages[1]], cursor: 'older-names', hasMore: true, cursorStatus: 'ok' };
+					}
+					return read(request);
+				};
+			},
+		});
+		try {
+			await namesStarted.p;
+			await session.getSubagentMessages('task');
+			releaseNames.complete();
+			await timeout(0);
+			session.resetTurnState('parent');
+			mockSession.fire('tool.execution_start', { toolCallId: 'read', toolName: 'read_agent', arguments: { agent_id: 'child' } });
+			const chat = subagentChatUri('shaped', session.ownerSessionUri.toString(), session.chatChannelUri.toString(), 'task');
+			assert.deepStrictEqual({
+				reads: mockSession.eventLogReadRequests.map(({ agentScope, types, cursor }) => ({ agentScope, types, cursor })),
+				invocations: getActions(signals).flatMap(action => action.type === ActionType.ChatToolCallReady && action.toolCallId === 'read' ? [action.invocationMessage] : []),
+			}, {
+				reads: [
+					{ agentScope: 'primary', types: ['subagent.started', 'subagent.completed', 'subagent.failed', 'system.notification', 'tool.execution_start', 'assistant.message'], cursor: undefined },
+					{ agentScope: 'all', types: undefined, cursor: undefined },
+				],
+				invocations: [{ markdown: `Read agent [Canonical task](${chat})` }],
+			});
+		} finally {
+			releaseNames.complete();
+		}
 	});
 
 	test('falls back to file reference when reading a symbol Resource attachment fails', async () => {
@@ -13413,8 +13713,9 @@ suite('CopilotAgentSession', () => {
 		});
 	}
 
-	for (const restored of [false, true]) {
-		test(`uses the subagent chat title for tool activity and notifications (restored=${restored})`, async () => {
+	for (const mode of ['live', 'seeded', 'history'] as const) {
+		test(`uses the subagent chat title for tool activity and notifications (${mode})`, async () => {
+			const restored = mode !== 'live';
 			const agentId = 'agent-take-all';
 			const parameters = { agent_type: 'general-purpose', name: 'take-all', description: 'Fix Take-all ground pickup' };
 			const task = { toolCallId: 'tc-task', toolName: 'task', arguments: parameters };
@@ -13423,14 +13724,17 @@ suite('CopilotAgentSession', () => {
 				resume: restored,
 				configureMockSession: restored ? mock => {
 					mock.messages = toSessionEvents([
+						{ type: 'assistant.message', data: { messageId: 'delegation', content: '', toolRequests: [{ toolCallId: 'tc-task', name: 'task', arguments: { description: 'Earlier request description' } }] } },
 						{ type: 'tool.execution_start', data: task },
 						{ type: 'subagent.started', agentId, data: identity },
 						{ type: 'tool.execution_complete', data: { toolCallId: 'tc-task', success: true } },
 					]);
 				} : undefined,
 			});
-			if (restored) {
+			if (mode === 'history') {
 				await session.getMessages();
+			} else if (mode === 'seeded') {
+				await timeout(0);
 			}
 			session.resetTurnState('turn-parent');
 			if (!restored) {
@@ -13464,6 +13768,7 @@ suite('CopilotAgentSession', () => {
 				}),
 				notifications: getActions(signals).flatMap(action => action.type === ActionType.ChatResponsePart && action.part.kind === ResponsePartKind.SystemNotification ? [action.part.content] : []),
 				coordinationParameters,
+				historyReads: mockSession.eventLogReadRequests.filter(request => !request.types).length,
 			}, {
 				chatTitles: restored ? [] : ['Fix Take-all ground pickup'],
 				toolMessages: [
@@ -13478,6 +13783,7 @@ suite('CopilotAgentSession', () => {
 					`[Fix Take\\-all ground pickup](${chat}) failed`,
 				],
 				coordinationParameters: { agent_id: agentId },
+				historyReads: mode === 'history' ? 1 : 0,
 			});
 		});
 	}
@@ -37442,6 +37748,33 @@ Use the attached image as context.
 			mockSession.fire('session.mcp_server_status_changed', { serverName: 'private-server', status: 'pending' });
 
 			assert.deepStrictEqual(runtimeRestartEvents(telemetryService), [{ kind: 'mcpServer', cause: 'runtime', firstTurn: false, phase: 'idle' }]);
+		});
+
+		test('reports a resumed session restart after a live completed turn without reading its history', async () => {
+			const telemetryService = new CapturingTelemetryService();
+			const { session, mockSession } = await createAgentSession(disposables, {
+				telemetryService,
+				resume: true,
+				configureMockSession: mock => {
+					mock.messages = toSessionEvents([
+						{ type: 'user.message', id: 'request', data: { content: 'hello' } },
+						{ type: 'assistant.message', data: { messageId: 'reply', content: 'hi' } },
+						{ type: 'session.idle', data: {} },
+					]);
+				},
+			});
+			session.resetTurnState('completed-turn');
+			mockSession.fire('assistant.turn_start', { turnId: 'sdk-completed-turn' });
+			mockSession.fire('session.idle', {});
+			mockSession.fire('session.mcp_server_status_changed', { serverName: 'private-server', status: 'connected' });
+			mockSession.fire('session.mcp_server_status_changed', { serverName: 'private-server', status: 'not_configured' });
+			mockSession.fire('session.mcp_server_status_changed', { serverName: 'private-server', status: 'pending' });
+			await timeout(0);
+
+			assert.deepStrictEqual({
+				restarts: runtimeRestartEvents(telemetryService),
+				historyReads: mockSession.eventLogReadRequests.filter(request => !request.types).length,
+			}, { restarts: [{ kind: 'mcpServer', cause: 'runtime', firstTurn: false, phase: 'idle' }], historyReads: 0 });
 		});
 
 		for (const pending of [false, true]) {
